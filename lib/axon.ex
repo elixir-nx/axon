@@ -614,7 +614,10 @@ defmodule Axon do
   ## Options
 
     * `:shape` - the expected input shape, use `nil` for dimensions
-      of a dynamic size.
+      of a dynamic size. It may also be a tuple or map of shapes for
+      container inputs. Inputs that do not match raise an `ArgumentError`
+      when the model runs, unless the model is built with
+      `validate_inputs: false` (see `build/2`).
 
     * `:optional` - if `true`, the input may be omitted when using
       the model. This needs to be handled in one of the subsequent
@@ -4412,6 +4415,10 @@ defmodule Axon do
     * `:global_layer_options` - a keyword list of options passed to
       layers that accept said options
 
+    * `:validate_inputs` - if `true`, raises when an input does not match
+      the `:shape` declared in `input/2`, in both `init_fn` and `predict_fn`.
+      Set to `false` to treat declared shapes as hints. Defaults to `true`
+
   All other options are forwarded to the underlying JIT compiler.
   """
   @doc type: :model
@@ -4424,7 +4431,7 @@ defmodule Axon do
     end
 
     {init_fn, predict_fn} = Axon.Compiler.build(model, opts)
-    opts = [on_conflict: :reuse] ++ opts
+    opts = [on_conflict: :reuse] ++ Keyword.delete(opts, :validate_inputs)
     {Nx.Defn.jit(init_fn, opts), Nx.Defn.jit(predict_fn, opts)}
   end
 
@@ -4453,6 +4460,7 @@ defmodule Axon do
       when is_list(opts) do
     {init_fn, predict_fn} = build(model, opts)
     model_state = Axon.ModelState.new(init_params)
+    opts = Keyword.delete(opts, :validate_inputs)
 
     # If there is a disk cache, we only want it to apply to the predict function
     init_opts = if is_binary(opts[:cache]), do: Keyword.delete(opts, :cache), else: opts

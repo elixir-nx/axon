@@ -320,9 +320,12 @@ defmodule Axon.Loop do
     * `:loss_scale` - type of loss-scaling to use, if any. Loss-scaling is necessary when
       doing mixed precision training for numerical stability. Defaults to `:identity` or
       no loss-scaling.
+
+    * `:validate_inputs` - forwarded to `Axon.build/2`. Set to `false` to treat
+      the shapes declared in `Axon.input/2` as hints. Defaults to `true`.
   """
   def train_step(model, loss, optimizer, opts \\ []) do
-    opts = Keyword.validate!(opts, [:seed, loss_scale: :identity])
+    opts = Keyword.validate!(opts, [:seed, :validate_inputs, loss_scale: :identity])
     loss_scale = opts[:loss_scale] || :identity
 
     {init_model_fn, forward_model_fn} = build_model_fns(model, :train, opts)
@@ -660,13 +663,16 @@ defmodule Axon.Loop do
     * `:loss_scale` - type of loss-scaling to use, if any. Loss-scaling is necessary when
       doing mixed precision training for numerical stability. Defaults to `:identity` or
       no loss-scaling.
+
+    * `:validate_inputs` - forwarded to `Axon.build/2`. Set to `false` to treat
+      the shapes declared in `Axon.input/2` as hints. Defaults to `true`.
   """
   def trainer(model, loss, optimizer, opts \\ []) do
-    opts = Keyword.validate!(opts, [:seed, :loss_scale, log: 50])
+    opts = Keyword.validate!(opts, [:seed, :loss_scale, :validate_inputs, log: 50])
 
     # Build loss now so we can use it as a metric
     loss_fn = build_loss_fn(loss)
-    step_opts = Keyword.take(opts, [:loss_scale, :seed])
+    step_opts = Keyword.take(opts, [:loss_scale, :seed, :validate_inputs])
     {init_fn, step_fn} = train_step(model, loss_fn, optimizer, step_opts)
 
     log_interval = opts[:log] || 50
