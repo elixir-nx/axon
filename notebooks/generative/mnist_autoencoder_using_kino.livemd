@@ -144,15 +144,22 @@ defmodule Noiser do
 
   @noise_factor 0.4
 
-  defn add_noise(images) do
+  defn add_noise(images, key) do
+    {noise, _key} = Nx.Random.normal(key, shape: Nx.shape(images))
+
     @noise_factor
-    |> Nx.multiply(Nx.random_normal(images))
+    |> Nx.multiply(noise)
     |> Nx.add(images)
     |> Nx.clip(0.0, 1.0)
   end
 end
 
-add_noise = Nx.Defn.jit(&Noiser.add_noise/1, compiler: EXLA)
+jit_add_noise = Nx.Defn.jit(&Noiser.add_noise/2, compiler: EXLA)
+
+# Every call uses a new key, so the noise is different each time
+add_noise = fn images ->
+  jit_add_noise.(images, Nx.Random.key(System.unique_integer([:positive])))
+end
 ```
 
 ```elixir
