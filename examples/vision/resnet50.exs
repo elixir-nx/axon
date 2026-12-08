@@ -1,5 +1,6 @@
 Mix.install([
-  {:axon, "~> 0.1.0"}
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"}
 ])
 
 defmodule ResNet50 do
@@ -25,7 +26,7 @@ defmodule ResNet50 do
     |> Axon.relu()
   end
 
-  defp identity_block(%Axon{output_shape: shape} = x, kernel_size, [f1, f2]) do
+  defp identity_block(x, kernel_size, [f1, f2, f3]) do
     x
     |> Axon.conv(f1, kernel_size: {1, 1})
     |> Axon.batch_norm()
@@ -33,7 +34,7 @@ defmodule ResNet50 do
     |> Axon.conv(f2, kernel_size: kernel_size, padding: :same)
     |> Axon.batch_norm()
     |> Axon.relu()
-    |> Axon.conv(elem(shape, 1), kernel_size: {1, 1})
+    |> Axon.conv(f3, kernel_size: {1, 1})
     |> Axon.batch_norm()
     |> Axon.add(x)
     |> Axon.relu()
@@ -52,30 +53,30 @@ defmodule ResNet50 do
     stage2 =
       stage1
       |> conv_block({3, 3}, [64, 64, 256], [1, 1])
-      |> identity_block({3, 3}, [64, 64])
-      |> identity_block({3, 3}, [64, 64])
+      |> identity_block({3, 3}, [64, 64, 256])
+      |> identity_block({3, 3}, [64, 64, 256])
 
     stage3 =
       stage2
       |> conv_block({3, 3}, [128, 128, 512])
-      |> identity_block({3, 3}, [128, 128])
-      |> identity_block({3, 3}, [128, 128])
-      |> identity_block({3, 3}, [128, 128])
+      |> identity_block({3, 3}, [128, 128, 512])
+      |> identity_block({3, 3}, [128, 128, 512])
+      |> identity_block({3, 3}, [128, 128, 512])
 
     stage4 =
       stage3
       |> conv_block({3, 3}, [256, 256, 1024])
-      |> identity_block({3, 3}, [256, 256])
-      |> identity_block({3, 3}, [256, 256])
-      |> identity_block({3, 3}, [256, 256])
-      |> identity_block({3, 3}, [256, 256])
-      |> identity_block({3, 3}, [256, 256])
+      |> identity_block({3, 3}, [256, 256, 1024])
+      |> identity_block({3, 3}, [256, 256, 1024])
+      |> identity_block({3, 3}, [256, 256, 1024])
+      |> identity_block({3, 3}, [256, 256, 1024])
+      |> identity_block({3, 3}, [256, 256, 1024])
 
     stage5 =
       stage4
       |> conv_block({3, 3}, [512, 512, 2048])
-      |> identity_block({3, 3}, [512, 512])
-      |> identity_block({3, 3}, [512, 512])
+      |> identity_block({3, 3}, [512, 512, 2048])
+      |> identity_block({3, 3}, [512, 512, 2048])
       |> Axon.avg_pool(kernel_size: {7, 7})
       |> Axon.flatten()
       |> Axon.dense(1000)

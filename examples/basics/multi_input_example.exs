@@ -1,7 +1,7 @@
 Mix.install([
-  {:axon, "~> 0.5"},
-  {:exla, "~> 0.5"},
-  {:nx, "~> 0.5"}
+  {:axon, "~> 0.9"},
+  {:exla, "~> 1.0"},
+  {:nx, "~> 1.0"}
 ])
 
 defmodule XOR do
