@@ -283,7 +283,9 @@ predict_fn.(params, input)
 And on backwards:
 
 ```elixir
-Nx.Defn.grad(fn params -> predict_fn.(params, input) end).(params)
+Nx.Defn.jit(fn params, input ->
+  Nx.Defn.grad(params, fn params -> predict_fn.(params, input) end)
+end).(params, input)
 ```
 
 <!-- livebook:{"output":true} -->
