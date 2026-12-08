@@ -167,7 +167,7 @@ model =
   |> Axon.dense(1)
 
 transform = fn %{model_state: model_state} ->
-  [model_state["dense_0"]["kernel"]]
+  [model_state.data["dense_0"]["kernel"]]
 end
 
 loop =
@@ -316,7 +316,7 @@ model =
   |> Axon.dense(1)
 
 transform = fn %{model_state: model_state} ->
-  [model_state["dense_0"]["kernel"]]
+  [model_state.data["dense_0"]["kernel"]]
 end
 
 loop =
