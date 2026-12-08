@@ -76,7 +76,9 @@ defmodule Data do
   """
   def prepare_training_data(images, batch_size) do
     Stream.flat_map([nil], fn nil ->
-      images |> Nx.shuffle(axis: :images) |> Nx.to_batched(batch_size)
+      key = Nx.Random.key(System.unique_integer([:positive]))
+      {shuffled_images, _key} = Nx.Random.shuffle(key, images, axis: :images)
+      Nx.to_batched(shuffled_images, batch_size)
     end)
     |> Stream.map(fn batch -> {batch, batch} end)
   end
@@ -374,17 +376,40 @@ defmodule Vae do
 
   @latent_features 10
 
-  defp sampling_layer(%Axon{} = input, _opts \\ []) do
-    Axon.layer(&sampling_layer_impl/2, [input], name: "sampling_layer", op_name: :sample)
+  defp sampling_layer(%Axon{} = input, opts \\ []) do
+    seed = Keyword.get_lazy(opts, :seed, fn -> :erlang.system_time() end)
+
+    # The random key is layer state, so every training step draws new noise
+    key_state =
+      Axon.param("key", fn _ -> {2} end,
+        type: {:u, 32},
+        initializer: fn _, _ -> Nx.Random.key(seed) end,
+        kind: :state
+      )
+
+    Axon.layer(&sampling_layer_impl/3, [input, key_state],
+      name: "sampling_layer",
+      op_name: :sample
+    )
   end
 
-  defnp sampling_layer_impl(x, _opts \\ []) do
+  defnp sampling_layer_impl(x, key, opts \\ []) do
+    opts = keyword!(opts, mode: :inference)
     mu = x[[0..-1//1, 0, 0..-1//1]]
     log_var = x[[0..-1//1, 1, 0..-1//1]]
     std_dev = Nx.exp(0.5 * log_var)
-    eps = Nx.random_normal(std_dev)
+    {eps, new_key} = Nx.Random.normal(key, shape: Nx.shape(std_dev), type: Nx.type(std_dev))
     sample = mu + std_dev * eps
+
     Nx.stack([sample, mu, std_dev], axis: 1)
+    |> sampling_mode_transform(new_key, opts[:mode])
+  end
+
+  deftransformp sampling_mode_transform(output, new_key, mode) do
+    case mode do
+      :train -> %Axon.StatefulOutput{output: output, state: %{"key" => new_key}}
+      :inference -> output
+    end
   end
 
   defp encoder_partial() do
