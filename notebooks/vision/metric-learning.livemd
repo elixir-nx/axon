@@ -3,6 +3,7 @@
 ```elixir
 Mix.install([
   {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
   {:scidata, "~> 0.1.9"},
   {:exla, "~> 1.0"},
   {:stb_image, "~> 1.0", override: true},
