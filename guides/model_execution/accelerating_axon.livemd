@@ -3,6 +3,7 @@
 ```elixir
 Mix.install([
   {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
   {:exla, "~> 1.0"},
   {:torchx, "~> 1.0"},
   {:benchee, "~> 1.1"},
