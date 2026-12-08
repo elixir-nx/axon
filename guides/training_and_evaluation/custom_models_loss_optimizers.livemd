@@ -4,8 +4,7 @@
 
 ```elixir
 Mix.install([
-  {:axon, github: "elixir-nx/axon"},
-  {:nx, "~> 0.3.0", github: "elixir-nx/nx", sparse: "nx", override: true}
+  {:axon, "~> 0.9"}
 ])
 ```
 
@@ -100,10 +99,10 @@ end
 
 ```elixir
 train_data =
-  Stream.repeatedly(fn ->
-    xs = Nx.random_normal({8, 1})
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {xs, key} = Nx.Random.normal(key, 0, 1, shape: {8, 1})
     ys = Nx.sin(xs)
-    {xs, ys}
+    {{xs, ys}, key}
   end)
 
 {init_fn, predict_fn} = Axon.build(model, mode: :train)
@@ -234,11 +233,11 @@ This is useful for constructing loss functions when dealing with multi-output sc
 
 ```elixir
 train_data =
-  Stream.repeatedly(fn ->
-    xs = Nx.random_normal({8, 1})
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {xs, key} = Nx.Random.normal(key, 0, 1, shape: {8, 1})
     y1 = Nx.sin(xs)
     y2 = Nx.cos(xs)
-    {xs, {y1, y2}}
+    {{xs, {y1, y2}}, key}
   end)
 
 shared =
@@ -351,10 +350,10 @@ When you specify an optimizer as an atom in `Axon.Loop.trainer/3`, it maps direc
 
 ```elixir
 train_data =
-  Stream.repeatedly(fn ->
-    xs = Nx.random_normal({8, 1})
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {xs, key} = Nx.Random.normal(key, 0, 1, shape: {8, 1})
     ys = Nx.sin(xs)
-    {xs, ys}
+    {{xs, ys}, key}
   end)
 
 model =
