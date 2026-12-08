@@ -2,10 +2,10 @@
 
 ```elixir
 Mix.install([
-  {:axon, "~> 0.7"},
+  {:axon, "~> 0.9"},
   {:scidata, "~> 0.1.9"},
-  {:exla, "~> 0.9"},
-  {:stb_image, "~> 0.5.2"},
+  {:exla, "~> 1.0"},
+  {:stb_image, "~> 1.0", override: true},
   {:kino_vega_lite, "~>0.1.13"}
 ])
 

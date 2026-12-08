@@ -2,13 +2,13 @@
 
 ```elixir
 Mix.install([
-  {:exla, "~> 0.4.0"},
-  {:nx, "~> 0.4.0", override: true},
-  {:axon, "~> 0.3.0"},
+  {:exla, "~> 1.0"},
+  {:nx, "~> 1.0"},
+  {:axon, "~> 0.9"},
   {:req, "~> 0.3.1"},
-  {:kino, "~> 0.7.0"},
+  {:kino, "~> 0.19"},
   {:scidata, "~> 0.1.9"},
-  {:stb_image, "~> 0.5.2"},
+  {:stb_image, "~> 1.0", override: true},
   {:table_rex, "~> 3.1.1"}
 ])
 ```

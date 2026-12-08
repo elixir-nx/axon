@@ -2,16 +2,16 @@
 
 ```elixir
 Mix.install([
-  {:axon, "~> 0.6.1"},
+  {:axon, "~> 0.9"},
   {:kino_vega_lite, "~> 0.1.13"},
-  {:nx, "~> 0.7.3"},
-  {:tucan, "~> 0.3.1"},
-  {:polaris, "~> 0.1.0"},
-  {:exla, "~> 0.7.3"},
+  {:nx, "~> 1.0"},
+  {:tucan, "~> 0.7"},
+  {:polaris, "~> 0.2"},
+  {:exla, "~> 1.0"},
   {:req, "~> 0.5.2"},
   {:vega_lite, "~> 0.1.9"},
   {:nimble_csv, "~> 1.2"},
-  {:scholar, "~> 0.3.1"}
+  {:scholar, "~> 0.5"}
 ])
 
 Nx.global_default_backend(EXLA.Backend)
