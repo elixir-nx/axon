@@ -52,12 +52,14 @@ defmodule Axon.Compiler do
     seed = Keyword.get_lazy(opts, :seed, fn -> :erlang.system_time() end)
     print_values = Keyword.get(opts, :print_values, false)
     global_layer_options = Keyword.get(opts, :global_layer_options, [])
+    validate_inputs? = Keyword.get(opts, :validate_inputs, true)
 
     config = %{
       mode: mode,
       debug?: debug?,
       global_layer_options: global_layer_options,
-      print_values: print_values
+      print_values: print_values,
+      validate_inputs?: validate_inputs?
     }
 
     {time, {root_id, {cache, _op_counts, _block_cache, model_state_meta}}} =
@@ -484,11 +486,11 @@ defmodule Axon.Compiler do
            op: :input,
            hooks: hooks,
            name: name_fn,
-           opts: [shape: _input_shape, optional: optional?]
+           opts: [shape: input_shape, optional: optional?]
          },
          nodes,
          {cache, op_counts, block_cache, model_state_meta},
-         %{mode: mode, print_values: print_values}
+         %{mode: mode, print_values: print_values, validate_inputs?: validate_inputs?}
        ) do
     name = name_fn.(:input, op_counts)
     op_counts = Map.update(op_counts, :input, 1, fn x -> x + 1 end)
@@ -497,8 +499,7 @@ defmodule Axon.Compiler do
     predict_fun = fn _params, inputs, state, _cache, result_cache, _fn_stacktrace ->
       value = get_input(all_inputs, inputs, name, optional?)
 
-      # TODO: Add this back in
-      # validate_input_shape!(value, shape)
+      if validate_inputs?, do: validate_input_shape!(name, value, input_shape)
 
       res =
         value
@@ -511,6 +512,9 @@ defmodule Axon.Compiler do
 
     init_fun = fn template, _cache, result_cache, _fn_stacktrace, _keys ->
       input = get_input(all_inputs, template, name, optional?)
+
+      if validate_inputs?, do: validate_input_shape!(name, input, input_shape)
+
       {Nx.to_template(input), {%{}, result_cache}}
     end
 
@@ -952,6 +956,113 @@ defmodule Axon.Compiler do
     model_funs = %{predict: predict_fun, init: init_fun}
     {id, model_funs, cache, op_counts, block_cache, model_state_meta}
   end
+
+  # Checks the value given for an input against the shape declared in
+  # `Axon.input/2`. Undeclared shapes and omitted optional inputs pass.
+  defp validate_input_shape!(_name, _value, nil), do: :ok
+  defp validate_input_shape!(_name, %Axon.None{}, _shape), do: :ok
+
+  defp validate_input_shape!(name, value, shape),
+    do: check_input_shape!(name, value, shape, [])
+
+  defp check_input_shape!(name, value, shape, path) do
+    cond do
+      shape_tuple?(shape) -> check_input_leaf!(name, value, shape, path)
+      is_tuple(shape) -> check_input_tuple!(name, value, shape, path)
+      is_map(shape) -> check_input_map!(name, value, shape, path)
+    end
+  end
+
+  # Same rule as Axon.Shape.input/1: an empty tuple or a tuple starting
+  # with a dimension is a shape, any other tuple is a container.
+  defp shape_tuple?(shape) when is_tuple(shape) do
+    tuple_size(shape) == 0 or is_integer(elem(shape, 0)) or is_nil(elem(shape, 0))
+  end
+
+  defp shape_tuple?(_), do: false
+
+  defp check_input_leaf!(name, value, shape, path) do
+    value_shape =
+      case value do
+        %Nx.Tensor{} -> Nx.shape(value)
+        number when is_number(number) -> {}
+        _ -> raise_input_mismatch!(name, shape, value, path)
+      end
+
+    cond do
+      tuple_size(value_shape) != tuple_size(shape) ->
+        raise ArgumentError,
+              "invalid input #{input_label(name, path)}: expected rank #{tuple_size(shape)}" <>
+                " (#{inspect(shape)}), got rank #{tuple_size(value_shape)}" <>
+                " (#{inspect(value_shape)})"
+
+      Axon.Shape.compatible?(value_shape, shape) ->
+        :ok
+
+      true ->
+        {actual, expected, index} =
+          [Tuple.to_list(value_shape), Tuple.to_list(shape)]
+          |> Enum.zip()
+          |> Enum.with_index()
+          |> Enum.find_value(fn {{d1, d2}, index} ->
+            if d1 != d2 and d2 != nil, do: {d1, d2, index}
+          end)
+
+        raise ArgumentError,
+              "invalid input #{input_label(name, path)}: expected shape #{inspect(shape)}" <>
+                " (nil means any size), got #{inspect(value_shape)}." <>
+                " Dimension #{index} is #{actual}, expected #{expected}."
+    end
+  end
+
+  defp check_input_tuple!(name, value, shape, path)
+       when is_tuple(value) and tuple_size(value) == tuple_size(shape) do
+    Enum.zip_reduce(Tuple.to_list(shape), Tuple.to_list(value), 0, fn shape_elem,
+                                                                      value_elem,
+                                                                      index ->
+      check_input_shape!(name, value_elem, shape_elem, path ++ [index])
+      index + 1
+    end)
+
+    :ok
+  end
+
+  defp check_input_tuple!(name, value, shape, path),
+    do: raise_input_mismatch!(name, shape, value, path)
+
+  defp check_input_map!(name, %{} = value, shape, path) when not is_struct(value) do
+    if Map.keys(value) -- Map.keys(shape) != [] or map_size(value) != map_size(shape) do
+      raise_input_mismatch!(name, shape, value, path)
+    end
+
+    Enum.each(shape, fn {key, shape_elem} ->
+      check_input_shape!(name, Map.fetch!(value, key), shape_elem, path ++ [key])
+    end)
+  end
+
+  defp check_input_map!(name, value, shape, path),
+    do: raise_input_mismatch!(name, shape, value, path)
+
+  defp raise_input_mismatch!(name, shape, value, path) do
+    raise ArgumentError,
+          "invalid input #{input_label(name, path)}: expected #{inspect(shape)}" <>
+            " (nil means any size), got #{inspect(input_value_shapes(value))}"
+  end
+
+  defp input_label(name, []), do: inspect(name)
+  defp input_label(name, path), do: "#{inspect(name)} at #{inspect(path)}"
+
+  defp input_value_shapes(%Nx.Tensor{} = tensor), do: Nx.shape(tensor)
+  defp input_value_shapes(number) when is_number(number), do: {}
+  defp input_value_shapes(%_{} = struct), do: struct
+
+  defp input_value_shapes(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&input_value_shapes/1) |> List.to_tuple()
+
+  defp input_value_shapes(%{} = map),
+    do: Map.new(map, fn {k, v} -> {k, input_value_shapes(v)} end)
+
+  defp input_value_shapes(other), do: other
 
   defp get_all_inputs(nodes) do
     nodes

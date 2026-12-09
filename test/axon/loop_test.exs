@@ -546,6 +546,27 @@ defmodule Axon.LoopTest do
       end
     end
 
+    test "raises when a batch does not match the declared input shape" do
+      data = [{Nx.iota({8, 4}, type: :f32), Nx.iota({8, 3}, type: :f32)}]
+
+      assert_raise ArgumentError, ~r/invalid input "input".*Dimension 1 is 4, expected 8/, fn ->
+        Axon.input("input", shape: {nil, 8})
+        |> Axon.dense(3)
+        |> Loop.trainer(:mean_squared_error, :sgd, log: 0)
+        |> Loop.run(data, Axon.ModelState.empty())
+      end
+    end
+
+    test "validate_inputs: false treats the declared input shape as a hint" do
+      data = [{Nx.iota({8, 4}, type: :f32), Nx.iota({8, 3}, type: :f32)}]
+
+      assert %Axon.Loop.State{} =
+               Axon.input("input", shape: {nil, 8})
+               |> Axon.dense(3)
+               |> Loop.trainer(:mean_squared_error, :sgd, log: 0, validate_inputs: false)
+               |> Loop.run(data, Axon.ModelState.empty())
+    end
+
     test "raises a clear error when targets and predictions have different shapes" do
       data = [{Nx.iota({8, 4}, type: :f32), Nx.iota({8, 2}, type: :f32)}]
 
