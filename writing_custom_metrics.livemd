@@ -2,7 +2,8 @@
 
 ```elixir
 Mix.install([
-  {:axon, ">= 0.5.0"}
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"}
 ])
 ```
 
@@ -167,7 +168,7 @@ model =
   |> Axon.dense(1)
 
 transform = fn %{model_state: model_state} ->
-  [model_state["dense_0"]["kernel"]]
+  [model_state.data["dense_0"]["kernel"]]
 end
 
 loop =
@@ -316,7 +317,7 @@ model =
   |> Axon.dense(1)
 
 transform = fn %{model_state: model_state} ->
-  [model_state["dense_0"]["kernel"]]
+  [model_state.data["dense_0"]["kernel"]]
 end
 
 loop =

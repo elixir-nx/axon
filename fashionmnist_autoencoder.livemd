@@ -2,9 +2,9 @@
 
 ```elixir
 Mix.install([
-  {:axon, "~> 0.3.0"},
-  {:nx, "~> 0.4.0", override: true},
-  {:exla, "~> 0.4.0"},
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
+  {:exla, "~> 1.0"},
   {:scidata, "~> 0.1.9"}
 ])
 
@@ -113,7 +113,7 @@ To better understand what is mean absolute error (MAE) and mean square error (MS
 mean_square_error = fn y_pred, y ->
   y_pred
   |> Nx.subtract(y)
-  |> Nx.power(2)
+  |> Nx.pow(2)
   |> Nx.mean()
 end
 
@@ -129,7 +129,8 @@ We will work with a sample image of a shoe, a slightly noised version of that im
 
 ```elixir
 shoe_image = train_images[0]
-noised_shoe_image = Nx.add(shoe_image, Nx.random_normal(shoe_image, 0.0, 0.05))
+{noise, _key} = Nx.Random.normal(Nx.Random.key(42), 0.0, 0.05, shape: Nx.shape(shoe_image))
+noised_shoe_image = Nx.add(shoe_image, noise)
 other_image = train_images[1]
 :ok
 ```

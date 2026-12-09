@@ -2,9 +2,9 @@
 
 ```elixir
 Mix.install([
-  {:axon, "~> 0.3.0"},
-  {:nx, "~> 0.4.0", override: true},
-  {:exla, "~> 0.4.0"},
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
+  {:exla, "~> 1.0"},
   {:kino_vega_lite, "~> 0.1.6"}
 ])
 
@@ -46,12 +46,12 @@ The training works with batches of examples, so we *repeatedly* generate a whole
 batch_size = 32
 
 data =
-  Stream.repeatedly(fn ->
-    x1 = Nx.random_uniform({batch_size, 1}, 0, 2)
-    x2 = Nx.random_uniform({batch_size, 1}, 0, 2)
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {x1, key} = Nx.Random.randint(key, 0, 2, shape: {batch_size, 1})
+    {x2, key} = Nx.Random.randint(key, 0, 2, shape: {batch_size, 1})
     y = Nx.logical_xor(x1, x2)
 
-    {%{"x1" => x1, "x2" => x2}, y}
+    {{%{"x1" => x1, "x2" => x2}, y}, key}
   end)
 ```
 
