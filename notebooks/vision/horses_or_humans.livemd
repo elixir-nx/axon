@@ -2,12 +2,12 @@
 
 ```elixir
 Mix.install([
-  {:axon, "~> 0.6.0"},
-  {:nx, "~> 0.6.0"},
-  {:exla, "~> 0.6.0"},
-  {:stb_image, "~> 0.6.0"},
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
+  {:exla, "~> 1.0"},
+  {:stb_image, "~> 1.0"},
   {:req, "~> 0.4.5"},
-  {:kino, "~> 0.11.0"}
+  {:kino, "~> 0.19"}
 ])
 
 Nx.global_default_backend(EXLA.Backend)
