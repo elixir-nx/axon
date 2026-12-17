@@ -143,6 +143,149 @@ defmodule CompilerTest do
 
       assert Exception.message(exception) =~ "ambiguous"
     end
+
+    test "raises if a static dimension does not match the declared shape" do
+      model =
+        Axon.input("pixel_values", shape: {nil, 224, 224, 3})
+        |> Axon.conv(8, kernel_size: 3, name: "conv")
+
+      {init_fn, predict_fn} = Axon.build(model)
+      good = Nx.broadcast(0.0, {1, 224, 224, 3})
+      bad = Nx.broadcast(0.0, {1, 3, 224, 224})
+      params = init_fn.(good, ModelState.empty())
+
+      exception = assert_raise ArgumentError, fn -> predict_fn.(params, bad) end
+
+      assert Exception.message(exception) ==
+               "invalid input \"pixel_values\": expected shape {nil, 224, 224, 3}" <>
+                 " (nil means any size), got {1, 3, 224, 224}." <>
+                 " Dimension 1 is 3, expected 224."
+    end
+
+    test "raises if the rank does not match the declared shape" do
+      model = Axon.input("pixel_values", shape: {nil, 224, 224, 3})
+      {_, predict_fn} = Axon.build(model)
+
+      exception =
+        assert_raise ArgumentError, fn ->
+          predict_fn.(ModelState.empty(), Nx.broadcast(0.0, {224, 224, 3}))
+        end
+
+      assert Exception.message(exception) ==
+               "invalid input \"pixel_values\": expected rank 4 ({nil, 224, 224, 3})," <>
+                 " got rank 3 ({224, 224, 3})"
+    end
+
+    test "raises on a static mismatch followed by a nil dimension" do
+      model = Axon.input("x", shape: {10, nil})
+      {_, predict_fn} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/Dimension 0 is 7, expected 10/, fn ->
+        predict_fn.(ModelState.empty(), Nx.broadcast(0.0, {7, 3}))
+      end
+    end
+
+    test "accepts any size for nil dimensions" do
+      model = Axon.input("x", shape: {nil, nil, 3})
+      {_, predict_fn} = Axon.build(model)
+
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({2, 5, 3}))) == {2, 5, 3}
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({4, 9, 3}))) == {4, 9, 3}
+    end
+
+    test "does not validate inputs without a declared shape" do
+      model = Axon.input("x")
+      {_, predict_fn} = Axon.build(model)
+
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({2, 5, 3}))) == {2, 5, 3}
+    end
+
+    test "accepts a bare tensor for a single input model" do
+      model = Axon.input("x", shape: {nil, 2})
+      {_, predict_fn} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        predict_fn.(ModelState.empty(), random({1, 3}))
+      end
+
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({1, 2}))) == {1, 2}
+    end
+
+    test "does not raise if an optional input is omitted" do
+      model =
+        Axon.layer(
+          fn x, _ -> if match?(%Axon.None{}, x), do: Nx.tensor(0), else: Nx.tensor(1) end,
+          [
+            Axon.optional(Axon.input("x", shape: {nil, 2}, optional: true))
+          ]
+        )
+
+      {_, predict_fn} = Axon.build(model)
+
+      assert_equal(predict_fn.(ModelState.empty(), %{}), Nx.tensor(0))
+      assert_equal(predict_fn.(ModelState.empty(), %{"x" => random({1, 2})}), Nx.tensor(1))
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        predict_fn.(ModelState.empty(), %{"x" => random({1, 3})})
+      end
+    end
+
+    test "raises naming the leaf of a container input" do
+      model = Axon.input("input_0", shape: %{foo: {nil, 1}, bar: {{nil, 2}, {nil, 3}}})
+      {_, predict_fn} = Axon.build(model)
+
+      good = %{foo: Nx.tensor([[1]]), bar: {Nx.tensor([[1, 2]]), Nx.tensor([[1, 2, 3]])}}
+      assert_equal(predict_fn.(ModelState.empty(), %{"input_0" => good}), good)
+
+      bad = %{good | bar: {Nx.tensor([[1, 2]]), Nx.tensor([[1, 2]])}}
+
+      exception =
+        assert_raise ArgumentError, fn ->
+          predict_fn.(ModelState.empty(), %{"input_0" => bad})
+        end
+
+      assert Exception.message(exception) =~ "invalid input \"input_0\" at [:bar, 1]"
+      assert Exception.message(exception) =~ "Dimension 1 is 2, expected 3"
+    end
+
+    test "raises if a container input has a different structure" do
+      model = Axon.input("input_0", shape: %{foo: {nil, 1}})
+      {_, predict_fn} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/invalid input "input_0"/, fn ->
+        predict_fn.(ModelState.empty(), %{
+          "input_0" => %{foo: Nx.tensor([[1]]), bar: Nx.tensor([[1]])}
+        })
+      end
+
+      assert_raise ArgumentError, ~r/invalid input "input_0"/, fn ->
+        predict_fn.(ModelState.empty(), %{"input_0" => {Nx.tensor([[1]])}})
+      end
+    end
+
+    test "raises if the init template does not match the declared shape" do
+      model = Axon.input("x", shape: {nil, 2}) |> Axon.dense(1)
+      {init_fn, _} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        init_fn.(Nx.template({1, 3}, :f32), ModelState.empty())
+      end
+    end
+
+    test "validate_inputs: false skips the check" do
+      model = Axon.input("x", shape: {nil, 2})
+      {init_fn, predict_fn} = Axon.build(model, validate_inputs: false)
+      input = random({1, 3})
+
+      assert ModelState.empty() == init_fn.(input, ModelState.empty())
+      assert_equal(predict_fn.(ModelState.empty(), input), input)
+
+      assert_equal(Axon.predict(model, ModelState.empty(), input, validate_inputs: false), input)
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        Axon.predict(model, ModelState.empty(), input)
+      end
+    end
   end
 
   describe "optional" do
@@ -792,7 +935,7 @@ defmodule CompilerTest do
     end
 
     test "computes forward pass with output policy" do
-      model = Axon.input("input", shape: {nil, 2}) |> Axon.embedding(1, 1, name: "embedding")
+      model = Axon.input("input", shape: {nil, 1}) |> Axon.embedding(1, 1, name: "embedding")
       policy = AMP.create_policy(output: {:bf, 16})
       mp_model = AMP.apply_policy(model, policy)
 
@@ -1251,7 +1394,7 @@ defmodule CompilerTest do
       for dropout <- @dropout_layers do
         model =
           apply(Axon, dropout, [
-            Axon.input("input", shape: {nil, 32, 32}),
+            Axon.input("input", shape: {nil, 16, 32}),
             [rate: 0.5, name: "dropout", seed: 0]
           ])
 
@@ -1388,7 +1531,7 @@ defmodule CompilerTest do
       assert Nx.type(bias) == {:f, 32}
 
       model2 =
-        Axon.input("input", shape: {nil, 3, 32, 32})
+        Axon.input("input", shape: {nil, 32, 32, 3})
         |> Axon.conv(32, name: "conv", bias_initializer: :zeros)
 
       assert {init_fn, _predict_fn} = Axon.build(model2)
@@ -1797,7 +1940,7 @@ defmodule CompilerTest do
       assert Nx.type(bias) == {:f, 32}
 
       model2 =
-        Axon.input("input", shape: {nil, 32, 32, 3})
+        Axon.input("input", shape: {nil, 2, 2, 3})
         |> Axon.conv_transpose(32, name: "conv", bias_initializer: :zeros)
 
       assert {init_fn, _predict_fn} = Axon.build(model2)
@@ -2291,7 +2434,7 @@ defmodule CompilerTest do
 
     test "initializes with custom initializers" do
       model1 =
-        Axon.input("input", shape: {nil, 3, 3, 2, 2})
+        Axon.input("input", shape: {nil, 3, 2, 2, 3})
         |> Axon.separable_conv3d(3, name: "conv", kernel_initializer: :zeros)
 
       input = random({1, 3, 2, 2, 3})
@@ -3047,7 +3190,7 @@ defmodule CompilerTest do
     end
 
     test "computes forward pass with output policy" do
-      model = Axon.input("input", shape: {nil, 2}) |> Axon.group_norm(1, name: "norm")
+      model = Axon.input("input", shape: {nil, 3}) |> Axon.group_norm(1, name: "norm")
       policy = AMP.create_policy(output: {:bf, 16})
       mp_model = AMP.apply_policy(model, policy)
 
@@ -3083,7 +3226,7 @@ defmodule CompilerTest do
     end
 
     test "computes forward pass with output policy" do
-      model = Axon.input("input_0", shape: {nil, 32}) |> Axon.flatten()
+      model = Axon.input("input_0", shape: {nil, 3}) |> Axon.flatten()
       policy = AMP.create_policy(output: {:bf, 16})
       mp_model = AMP.apply_policy(model, policy)
 
