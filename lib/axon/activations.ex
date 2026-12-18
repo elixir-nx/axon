@@ -200,33 +200,44 @@ defmodule Axon.Activations do
     |> Nx.multiply(Nx.divide(x, 2))
   end
 
+  @hard_sigmoid_alpha 1 / 6
+
   @doc ~S"""
   Hard sigmoid activation.
+
+  Computes `alpha * x + beta` and clips the result to `[0, 1]`.
+
+  ## Options
+
+    * `:alpha` - Slope before clipping. Defaults to `1 / 6`.
+    * `:beta` - Offset before clipping. Defaults to `0.5`.
 
   ## Examples
 
       iex> Axon.Activations.hard_sigmoid(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8]
+        [0.0, 0.16666667, 0.33333334, 0.5, 0.6666667, 0.8333333, 1.0]
       >
 
       iex> Axon.Activations.hard_sigmoid(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [0.0, 0.0, 0.0],
-          [0.398, 0.598, 0.797]
+          [0.332, 0.166, 0.0],
+          [0.664, 0.832, 1.0]
         ]
       >
 
   """
   defblock hard_sigmoid(x, opts \\ []) do
-    opts = keyword!(opts, alpha: 0.2, beta: 0.2)
+    opts = keyword!(opts, alpha: @hard_sigmoid_alpha, beta: 0.5)
 
-    x
-    |> Nx.multiply(opts[:alpha])
-    |> Nx.add(opts[:beta])
+    case {opts[:alpha], opts[:beta]} do
+      # Adding before dividing preserves the clipping thresholds in bf16.
+      {@hard_sigmoid_alpha, 0.5} -> Nx.divide(Nx.add(x, 3.0), 6)
+      {alpha, beta} -> Nx.add(Nx.multiply(x, alpha), beta)
+    end
     |> Nx.max(0)
     |> Nx.min(1)
   end
@@ -234,8 +245,11 @@ defmodule Axon.Activations do
   @doc ~S"""
   Hard sigmoid weighted linear unit activation.
 
+  Multiplies the input by `hard_sigmoid/2`, forwarding the `:alpha` and
+  `:beta` options. With the default options, this gives
+
   $$f(x_i) = \begin{cases} 0 & x_i \leq -3 \newline
-  x & x_i \geq 3 \newline
+  x_i & x_i \geq 3 \newline
   \frac{x_i^2}{6} + \frac{x_i}{2} & otherwise \end{cases}$$
 
   ## Examples
@@ -243,15 +257,15 @@ defmodule Axon.Activations do
       iex> Axon.Activations.hard_silu(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [-0.0, -0.0, -0.0, 0.0, 0.4, 1.2, 2.4]
+        [-0.0, -0.33333334, -0.33333334, 0.0, 0.6666667, 1.6666666, 3.0]
       >
 
       iex> Axon.Activations.hard_silu(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.0, -0.0, -0.0],
-          [0.398, 1.195, 2.39]
+          [-0.332, -0.332, -0.0],
+          [0.664, 1.664, 3.0]
         ]
       >
 
