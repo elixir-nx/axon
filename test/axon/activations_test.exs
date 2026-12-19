@@ -488,8 +488,8 @@ defmodule Axon.ActivationsTest do
 
     test "uses the other default when overriding only the slope or offset" do
       x = Nx.tensor(1.5)
-      assert Axon.Activations.hard_sigmoid(x, alpha: 0.25) == Nx.tensor(0.875)
-      assert Axon.Activations.hard_sigmoid(x, beta: 0.25) == Nx.tensor(0.5)
+      assert_equal(Axon.Activations.hard_sigmoid(x, alpha: 0.25), Nx.tensor(0.875))
+      assert_equal(Axon.Activations.hard_sigmoid(x, beta: 0.25), Nx.tensor(0.5))
     end
 
     test "accepts an explicit slope and offset" do
