@@ -476,6 +476,47 @@ defmodule Axon.ActivationsTest do
     end
   end
 
+  describe "hard_sigmoid" do
+    test "matches the default formula with implicit and explicit defaults" do
+      x = Nx.tensor([-4.0, -3.0, 0.0, 3.0, 4.0])
+      expected = Nx.tensor([0.0, 0.0, 0.5, 1.0, 1.0])
+
+      for opts <- [[], [alpha: 1 / 6], [beta: 0.5], [alpha: 1 / 6, beta: 0.5]] do
+        assert_all_close(expected, Axon.Activations.hard_sigmoid(x, opts))
+      end
+    end
+
+    test "uses the other default when overriding only the slope or offset" do
+      x = Nx.tensor(1.5)
+      assert_equal(Axon.Activations.hard_sigmoid(x, alpha: 0.25), Nx.tensor(0.875))
+      assert_equal(Axon.Activations.hard_sigmoid(x, beta: 0.25), Nx.tensor(0.5))
+    end
+
+    test "accepts an explicit slope and offset" do
+      actual = Axon.Activations.hard_sigmoid(Nx.tensor(0.0), alpha: 0.2, beta: 0.2)
+      assert_all_close(Nx.tensor(0.2), actual)
+    end
+  end
+
+  describe "hard_silu" do
+    test "matches the default formula between the clipping thresholds" do
+      x = Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0])
+      expected = Nx.tensor([0.0, -1 / 3, -1 / 3, 0.0, 2 / 3, 5 / 3, 3.0])
+      assert_all_close(expected, Axon.Activations.hard_silu(x))
+    end
+
+    test "returns zero below the lower threshold and the input above the upper threshold" do
+      actual = Axon.Activations.hard_silu(Nx.tensor([-4.0, 4.0]))
+      assert_all_close(Nx.tensor([0.0, 4.0]), actual)
+    end
+
+    test "forwards the explicit slope and offset to hard_sigmoid" do
+      x = Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0])
+      actual = Axon.Activations.hard_silu(x, alpha: 0.2, beta: 0.2)
+      assert_all_close(Nx.tensor([0.0, 0.0, 0.0, 0.0, 0.4, 1.2, 2.4]), actual)
+    end
+  end
+
   describe "hard_tanh" do
     test "forward matches jax for rank 1 and type {:f, 32}" do
       a = Nx.tensor([0.31174659729003906, 0.6287908554077148, 0.8463948369026184])
