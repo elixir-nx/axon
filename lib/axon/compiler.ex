@@ -297,9 +297,143 @@ defmodule Axon.Compiler do
     end
   end
 
-  defp merge_model_state!(state, init_state) do
-    %{state | data: merge_params!(state.data, init_state.data)}
+  defp merge_model_state!(%Axon.ModelState{} = state, %Axon.ModelState{} = init_state) do
+    %{
+      state
+      | data: merge_params!(state.data, init_state.data),
+        frozen_parameters:
+          merge_frozen_parameters(
+            state.frozen_parameters,
+            init_state.frozen_parameters,
+            state.data
+          )
+    }
   end
+
+  # Union graph-level `frozen:` flags with `Axon.ModelState.freeze/2`.
+  # Graph metadata stores lists of parameter names; `freeze/2` may nest
+  # maps for composite parameters (LSTM kernels) and blocks.
+  defp merge_frozen_parameters(graph_frozen, init_frozen, data) do
+    data = data || %{}
+
+    graph_frozen
+    |> normalize_frozen()
+    |> union_frozen(normalize_frozen(init_frozen), data)
+    |> valid_frozen_parameters(data)
+  end
+
+  defp normalize_frozen(nil), do: %{}
+  defp normalize_frozen(%{} = frozen) when not is_struct(frozen), do: frozen
+  defp normalize_frozen(_), do: %{}
+
+  defp union_frozen(left, right, data) when is_map(left) and is_map(right) do
+    Map.merge(left, right, fn key, left_val, right_val ->
+      union_frozen(left_val, right_val, nested_data(data, key))
+    end)
+  end
+
+  defp union_frozen(left, right, _data) when is_list(left) and is_list(right) do
+    Enum.uniq(left ++ right)
+  end
+
+  # Keep nested freeze maps exact: expand graph-style name lists against
+  # composite `data` instead of collapsing map keys into the list. Leaf
+  # parents stay lists, where map keys are parameter names. If `data` is
+  # missing or not a plain map, drop the mixed subtree instead of recursing
+  # on an unexpanded list.
+  defp union_frozen(left, right, data)
+       when is_list(left) and is_map(right) and not is_struct(right) and is_map(data) and
+              not is_struct(data) do
+    if composite_data?(data) do
+      union_frozen(expand_frozen_list(left, data), right, data)
+    else
+      Enum.uniq(left ++ Map.keys(right))
+    end
+  end
+
+  defp union_frozen(left, right, data)
+       when is_map(left) and not is_struct(left) and is_list(right) and is_map(data) and
+              not is_struct(data) do
+    union_frozen(right, left, data)
+  end
+
+  defp union_frozen(left, right, _data)
+       when (is_list(left) and is_map(right)) or (is_map(left) and is_list(right)) do
+    %{}
+  end
+
+  defp union_frozen(left, _right, _data) when is_list(left) or is_map(left), do: left
+  defp union_frozen(_left, right, _data), do: right
+
+  defp expand_frozen_list(names, data)
+       when is_list(names) and is_map(data) and not is_struct(data) do
+    Enum.reduce(names, %{}, fn name, acc ->
+      case Map.fetch(data, name) do
+        {:ok, nested} -> Map.put(acc, name, freeze_subtree(nested))
+        :error -> acc
+      end
+    end)
+  end
+
+  defp expand_frozen_list(_names, _data), do: %{}
+
+  defp freeze_subtree(%{} = map) when not is_struct(map) do
+    if Enum.all?(Map.values(map), &leaf_parameter?/1) do
+      Map.keys(map)
+    else
+      Map.new(map, fn {key, value} -> {key, freeze_subtree(value)} end)
+    end
+  end
+
+  defp freeze_subtree(_leaf), do: []
+
+  defp leaf_parameter?(%Nx.Tensor{}), do: true
+  defp leaf_parameter?(%Axon.Quantization.QTensor{}), do: true
+  defp leaf_parameter?(%Axon.ModelState.SharedParameter{}), do: true
+  defp leaf_parameter?(_), do: false
+
+  defp composite_data?(%{} = data) when not is_struct(data) do
+    Enum.any?(Map.values(data), fn
+      %{} = nested -> not leaf_parameter?(nested)
+      _ -> false
+    end)
+  end
+
+  defp composite_data?(_), do: false
+
+  defp nested_data(%{} = data, key) when not is_struct(data), do: Map.get(data, key)
+  defp nested_data(_data, _key), do: nil
+
+  defp valid_frozen_parameters(frozen, data) when is_map(frozen) and is_map(data) do
+    Enum.reduce(frozen, %{}, fn {key, value}, acc ->
+      case data do
+        %{^key => nested} ->
+          case valid_frozen_value(value, nested) do
+            :drop -> acc
+            kept -> Map.put(acc, key, kept)
+          end
+
+        _ ->
+          Logger.warning("found unexpected key in the frozen parameters map: #{inspect(key)}")
+          acc
+      end
+    end)
+  end
+
+  defp valid_frozen_parameters(_frozen, _data), do: %{}
+
+  defp valid_frozen_value(names, nested) when is_list(names) and is_map(nested) do
+    kept = Enum.filter(names, &Map.has_key?(nested, &1))
+    if kept == [], do: :drop, else: kept
+  end
+
+  defp valid_frozen_value(%{} = nested_frozen, %{} = nested_data)
+       when not is_struct(nested_frozen) and not is_struct(nested_data) do
+    kept = valid_frozen_parameters(nested_frozen, nested_data)
+    if kept == %{}, do: :drop, else: kept
+  end
+
+  defp valid_frozen_value(_value, _nested), do: :drop
 
   defp merge_params!(params, init_params) do
     Enum.reduce(init_params, params, fn {key, value}, params ->
@@ -1398,8 +1532,23 @@ defmodule Axon.Compiler do
     initializer.(shape, type, keys[layer_id][name])
   end
 
-  defp maybe_freeze(param, true), do: Nx.Defn.Kernel.stop_grad(param)
   defp maybe_freeze(param, false), do: param
+  defp maybe_freeze(%Nx.Tensor{} = param, true), do: Nx.Defn.Kernel.stop_grad(param)
+
+  defp maybe_freeze(%Axon.Quantization.QTensor{} = param, true) do
+    %{
+      param
+      | value: maybe_freeze(param.value, true),
+        scale: maybe_freeze(param.scale, true),
+        zero_point: maybe_freeze(param.zero_point, true)
+    }
+  end
+
+  defp maybe_freeze(%{} = param, true) when not is_struct(param) do
+    Map.new(param, fn {key, value} -> {key, maybe_freeze(value, true)} end)
+  end
+
+  defp maybe_freeze(param, true), do: param
 
   defp maybe_print_values(value, layer, true) do
     Nx.Defn.Kernel.print_value(value, label: layer)
