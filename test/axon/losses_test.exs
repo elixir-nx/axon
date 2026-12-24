@@ -148,6 +148,60 @@ defmodule Axon.LossesTest do
         Nx.tensor(7.562242031097412)
       )
     end
+
+    test "sparse softmax loss matches inside jit and eager" do
+      y_true = Nx.tensor([[2], [0], [1]])
+      logits = Nx.tensor([[1.0, 2.0, 0.5], [0.3, 0.1, 0.9], [2.0, 1.0, 0.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.categorical_cross_entropy(y_true, Axon.Activations.softmax(logits),
+          sparse: true,
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(eager, Nx.tensor(1.5547305))
+    end
+
+    test "sparse 1-d softmax loss matches inside jit and eager" do
+      y_true = Nx.tensor([2, 0, 1])
+      logits = Nx.tensor([[1.0, 2.0, 0.5], [0.3, 0.1, 0.9], [2.0, 1.0, 0.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.categorical_cross_entropy(y_true, Axon.Activations.softmax(logits),
+          sparse: true,
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(eager, Nx.tensor(1.5547305))
+    end
+
+    test "dense softmax loss matches inside jit and eager" do
+      y_true = Nx.tensor([[0, 0, 1], [1, 0, 0], [0, 1, 0]])
+      logits = Nx.tensor([[1.0, 2.0, 0.5], [0.3, 0.1, 0.9], [2.0, 1.0, 0.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.categorical_cross_entropy(y_true, Axon.Activations.softmax(logits),
+          sparse: false,
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(eager, Nx.tensor(1.5547305))
+    end
   end
 
   describe "ctcloss" do
