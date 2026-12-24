@@ -1655,4 +1655,75 @@ defmodule Axon.LoopTest do
       end)
     end
   end
+
+  describe "frozen parameters" do
+    test "Axon.ModelState.freeze/2 keeps frozen layers unchanged during trainer/run" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.layer_norm(name: "norm_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      state0 = init_fn.(Nx.template({1, 3}, :f32), Axon.ModelState.empty())
+
+      frozen =
+        Axon.ModelState.freeze(state0, fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+
+      data = [{Nx.tensor([[0.1, 0.2, 0.3]]), Nx.tensor([[1.0]])}]
+
+      %State{step_state: %{model_state: final, optimizer_state: optimizer_state}} =
+        model
+        |> Loop.trainer(:mean_squared_error, Polaris.Optimizers.adam(learning_rate: 0.1), log: 0)
+        |> Loop.run(data, frozen, epochs: 1)
+
+      assert Enum.sort(final.frozen_parameters["dense_0"]) == ["bias", "kernel"]
+      refute Map.has_key?(final.frozen_parameters, "dense_1")
+      refute Map.has_key?(final.frozen_parameters, "norm_0")
+
+      assert_equal(final.data["dense_0"]["kernel"], frozen.data["dense_0"]["kernel"])
+      assert_equal(final.data["dense_0"]["bias"], frozen.data["dense_0"]["bias"])
+
+      refute Nx.to_number(
+               Nx.all_close(final.data["dense_1"]["kernel"], frozen.data["dense_1"]["kernel"])
+             ) ==
+               1
+
+      {_scale, %{mu: mu, nu: nu}} = optimizer_state
+      refute Map.has_key?(mu, "dense_0")
+      refute Map.has_key?(nu, "dense_0")
+      assert Map.has_key?(mu, "dense_1")
+      assert Map.has_key?(mu, "norm_0")
+    end
+
+    test "train_step init does not allocate Adam state for frozen parameters" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      state0 = init_fn.(Nx.template({1, 3}, :f32), Axon.ModelState.empty())
+
+      frozen =
+        Axon.ModelState.freeze(state0, fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+
+      {step_init_fn, _} =
+        Loop.train_step(model, :mean_squared_error, Polaris.Optimizers.adam(learning_rate: 0.1))
+
+      step_state = step_init_fn.({Nx.tensor([[0.1, 0.2, 0.3]]), Nx.tensor([[1.0]])}, frozen)
+
+      assert Enum.sort(step_state.model_state.frozen_parameters["dense_0"]) == ["bias", "kernel"]
+
+      {_scale, %{mu: mu}} = step_state.optimizer_state
+      refute Map.has_key?(mu, "dense_0")
+      assert Map.has_key?(mu, "dense_1")
+    end
+  end
 end

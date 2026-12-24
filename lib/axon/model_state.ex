@@ -142,7 +142,8 @@ defmodule Axon.ModelState do
                  frozen_parameters: frozen
                }) do
     parameters
-    |> tree_diff(frozen)
+    |> align_parameter_access(data)
+    |> tree_diff(align_frozen_access(frozen || %{}, data))
     |> then(&tree_get(data, &1))
   end
 
@@ -321,6 +322,75 @@ defmodule Axon.ModelState do
       end
     end)
   end
+
+  # Graph metadata stores composite parameters as name lists, while
+  # `freeze/2` nests maps down to leaf tensors. Align both trees to the
+  # data shape so `tree_diff/2` can subtract partial composite freezes.
+  defp align_parameter_access(access, data) when is_map(access) and is_map(data) do
+    if is_struct(data) do
+      access
+    else
+      Map.new(access, fn {key, value} ->
+        {key, align_parameter_access(value, Map.get(data, key))}
+      end)
+    end
+  end
+
+  defp align_parameter_access(names, data) when is_list(names) do
+    if composite_data?(data) do
+      Map.new(names, fn name ->
+        {name, freeze_all_access(Map.get(data, name))}
+      end)
+    else
+      names
+    end
+  end
+
+  defp align_parameter_access(access, _data), do: access
+
+  defp align_frozen_access(frozen, data) when is_map(frozen) and is_map(data) do
+    if is_struct(data) do
+      frozen
+    else
+      Map.new(frozen, fn {key, value} ->
+        {key, align_frozen_access(value, Map.get(data, key))}
+      end)
+    end
+  end
+
+  defp align_frozen_access(names, data) when is_list(names) do
+    if composite_data?(data) do
+      Map.new(names, fn name ->
+        {name, freeze_all_access(Map.get(data, name))}
+      end)
+    else
+      names
+    end
+  end
+
+  defp align_frozen_access(frozen, _data), do: frozen
+
+  defp freeze_all_access(%{} = data) when not is_struct(data) do
+    if composite_data?(data) do
+      Map.new(data, fn {key, value} -> {key, freeze_all_access(value)} end)
+    else
+      Map.keys(data)
+    end
+  end
+
+  defp freeze_all_access(_data), do: []
+
+  defp composite_data?(%{} = data) when not is_struct(data) do
+    Enum.any?(Map.values(data), &composite_value?/1)
+  end
+
+  defp composite_data?(_), do: false
+
+  defp composite_value?(%Nx.Tensor{}), do: false
+  defp composite_value?(%Axon.Quantization.QTensor{}), do: false
+  defp composite_value?(%Axon.ModelState.SharedParameter{}), do: false
+  defp composite_value?(%{} = nested) when not is_struct(nested), do: true
+  defp composite_value?(_), do: false
 
   defp tree_diff(lhs, rhs) do
     Enum.reduce(lhs, %{}, fn {key, val_lhs}, acc ->
