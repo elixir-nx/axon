@@ -90,7 +90,8 @@ defmodule Axon.LossScale do
   defnp unscale_dynamic(value, %{loss_scale: loss_scale} = state, opts \\ []) do
     inv_loss_scale = 1 / loss_scale
     unscaled = deep_new(value, fn x -> x * inv_loss_scale end)
-    {unscaled, adjust_dynamic(value, state, opts)}
+    {scale, counter, finite?} = adjust_dynamic(value, state, opts)
+    {unscaled, %{loss_scale: scale, counter: mark_finite(counter, unscaled, finite?)}}
   end
 
   defnp adjust_dynamic(grads, %{loss_scale: loss_scale, counter: counter}, opts \\ []) do
@@ -99,6 +100,7 @@ defmodule Axon.LossScale do
     grads_are_finite =
       deep_reduce(grads, Nx.tensor(1), fn x, acc ->
         x
+        |> Nx.devectorize()
         |> is_finite()
         |> Nx.logical_and(acc)
       end)
@@ -116,10 +118,20 @@ defmodule Axon.LossScale do
 
     new_counter = Nx.remainder(counter + 1, opts[:period]) * grads_are_finite
 
-    %{loss_scale: new_loss_scale, counter: new_counter}
+    {new_loss_scale, new_counter, grads_are_finite}
   end
 
-  defnp is_finite(x), do: Nx.all(Nx.logical_not(Nx.is_infinity(x)))
+  # Carry the decision only while tracing this step. It must not add a tensor
+  # to the next step's donated inputs or change the shape of a checkpoint.
+  # Tie it to the actual gradient expressions, since a custom callback can
+  # keep the counter and replace the gradients after unscaling.
+  deftransformp mark_finite(counter, gradients, finite?) do
+    Nx.Defn.Expr.metadata(counter, %{axon_loss_scale: {gradients, finite?}})
+  end
+
+  defnp is_finite(x) do
+    Nx.all(Nx.logical_not(Nx.logical_or(Nx.is_nan(x), Nx.is_infinity(x))))
+  end
 
   defnp first_finite(a, b), do: Nx.select(is_finite(a), a, b)
 end
