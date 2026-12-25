@@ -215,6 +215,7 @@ defmodule Axon.Loop do
   alias Axon.Loop.State
 
   import Axon.Shared
+  import Nx.Defn, only: [defnp: 2]
 
   @file_version 1
 
@@ -311,6 +312,12 @@ defmodule Axon.Loop do
   the model through `model_parameters = Axon.Update.apply_updates(model_parameters, scaled_updates)`.
   See `Polaris.Updates` for more information on building optimizers.
 
+  With built-in dynamic loss scaling, non-finite gradients retain the previous
+  trainable parameters and optimizer state. The optimizer still computes a
+  candidate update. Initialize the full optimizer state in `init_fn` and keep
+  its structure, metadata, tensor types and axes stable. If the compiled step
+  cannot return the previous state on overflow, it raises a runtime error.
+
   ## Options
 
     * `:seed` - seed to use when constructing models. Seed controls random initialization
@@ -403,6 +410,14 @@ defmodule Axon.Loop do
 
         updated_parameters = Polaris.Updates.apply_updates(trainable_parameters, updates)
 
+        {updated_parameters, new_optimizer_state} =
+          maybe_skip_update(
+            gradients,
+            new_loss_scale_state,
+            {updated_parameters, new_optimizer_state},
+            {trainable_parameters, optimizer_state}
+          )
+
         %{prediction: preds, state: updated_state} = model_out
 
         new_loss =
@@ -432,6 +447,54 @@ defmodule Axon.Loop do
       Nx.Defn.jit(init_fn, on_conflict: :reuse),
       Nx.Defn.jit(step_fn, on_conflict: :reuse)
     }
+  end
+
+  defp maybe_skip_update(
+         gradients,
+         %{
+           counter: %Nx.Tensor{
+             data: %Nx.Defn.Expr{
+               op: :metadata,
+               args: [_, %{axon_loss_scale: {gradients, finite?}}]
+             }
+           }
+         },
+         updated,
+         previous
+       ) do
+    # Optimizers can return numbers or tensors captured outside the trace.
+    updated = Nx.Defn.Composite.traverse(updated, &Nx.Defn.Expr.tensor/1)
+
+    if update_template(updated) === update_template(previous) do
+      deep_merge(updated, previous, &Nx.select(finite?, &1, &2))
+    else
+      require_finite_update(finite?, updated)
+    end
+  end
+
+  defp maybe_skip_update(_gradients, _scale_state, updated, _previous), do: updated
+
+  # Compare kept container metadata and all tensor axes and types. Donation
+  # only describes ownership of the input buffer, not the output value.
+  defp update_template(state) do
+    Nx.Defn.Composite.traverse(state, &%{Nx.to_template(&1) | donatable?: false})
+  end
+
+  # A compiled step has one fixed output structure. An optimizer may still
+  # create its state lazily on a finite first step.
+  defnp require_finite_update(finite?, updated) do
+    if finite? do
+      updated
+    else
+      # Match the output types without evaluating vectorized updates on the error path.
+      placeholders = deep_new(updated, fn t -> Nx.as_type(0, Nx.type(t)) end)
+
+      io_call(placeholders, fn _ ->
+        raise "cannot skip an overflowing update with a changing state. " <>
+                "Keep the structure, metadata, tensor types and axes stable " <>
+                "and initialize the full optimizer state in init_fn"
+      end)
+    end
   end
 
   defp tree_merge(lhs, rhs, fun) do
