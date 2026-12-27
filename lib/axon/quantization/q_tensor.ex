@@ -84,15 +84,10 @@ defmodule Axon.Quantization.QTensor do
         :target_dtype
       ])
 
-    min_val = Nx.reduce_min(input, axes: opts[:reduction_dims])
-    max_val = Nx.reduce_max(input, axes: opts[:reduction_dims])
-
-    min_val_neg = Nx.min(min_val, 0)
-    max_val_pos = Nx.max(max_val, 0)
-    max_val_pos = Nx.max(Nx.negate(min_val_neg), max_val_pos)
+    max_abs = Nx.reduce_max(Nx.abs(input), axes: opts[:reduction_dims])
 
     divisor = (opts[:quant_max] - opts[:quant_min]) / 2
-    scale = max_val_pos / divisor
+    scale = max_abs / divisor
     scale = Nx.clip(scale, Nx.Constants.epsilon(:f32), Nx.reduce_max(scale))
     zero_point = Nx.broadcast(opts[:zero_point_value], scale)
 
@@ -101,7 +96,7 @@ defmodule Axon.Quantization.QTensor do
 
     value =
       input
-      |> Nx.multiply(Nx.divide(1, scale_r))
+      |> Nx.divide(scale_r)
       |> Nx.round()
       |> Nx.add(zero_point_r)
       |> Nx.clip(opts[:quant_min], opts[:quant_max])
