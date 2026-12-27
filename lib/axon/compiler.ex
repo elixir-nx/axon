@@ -534,8 +534,10 @@ defmodule Axon.Compiler do
     key = {:predict_cache, parent_id}
 
     case result_cache do
-      %{^key => {expr, state}} ->
-        {expr, {state, result_cache}}
+      %{^key => {expr, cached_state}} ->
+        # The cached state only covers the layers below this node, so keep
+        # what was accumulated from its siblings in the meantime
+        {expr, {Map.merge(cached_state, state), result_cache}}
 
       %{} ->
         {expr, {state, result_cache}} =

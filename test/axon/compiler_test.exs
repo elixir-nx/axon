@@ -6721,6 +6721,42 @@ defmodule CompilerTest do
     end
   end
 
+  describe "layer state in graphs with shared nodes" do
+    test "is kept when a node is reached again after a stateful branch" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+      input = Axon.input("input", shape: {nil, 2})
+      branch = &Axon.batch_norm(&1, name: "bn")
+
+      models = [
+        Axon.add(input, branch.(input)),
+        Axon.add(branch.(input), input),
+        Axon.residual(input, branch),
+        Axon.concatenate([branch.(input), input])
+      ]
+
+      for model <- models do
+        {init_fn, predict_fn} = Axon.build(model, mode: :train)
+        assert %{state: state} = predict_fn.(init_fn.(x, ModelState.empty()), x)
+        assert %{"bn" => %{"mean" => mean}} = state
+        assert_all_close(mean, Nx.tensor([1.8, 3.6]))
+      end
+    end
+
+    test "is kept for every branch of a shared stateful node" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+
+      shared =
+        Axon.input("input", shape: {nil, 2})
+        |> Axon.batch_norm(name: "shared")
+
+      model = Axon.residual(shared, &Axon.batch_norm(&1, name: "branch"))
+
+      {init_fn, predict_fn} = Axon.build(model, mode: :train)
+      assert %{state: state} = predict_fn.(init_fn.(x, ModelState.empty()), x)
+      assert Enum.sort(Map.keys(state)) == ["branch", "shared"]
+    end
+  end
+
   defp sorted_frozen(frozen) when is_map(frozen) do
     Map.new(frozen, fn
       {key, names} when is_list(names) -> {key, Enum.sort(names)}

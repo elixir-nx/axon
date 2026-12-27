@@ -6,6 +6,10 @@
 
 * Inputs are checked against the `:shape` declared in `Axon.input/2`. A wrong rank or a wrong fixed dimension raises an `ArgumentError` that names the input. `nil` dimensions still accept any size, so a fixed size such as `{nil, 224, 224, 3}` now raises for other spatial sizes. Opt out with `validate_inputs: false` on `Axon.build/2`, `Axon.Loop.trainer/4` and `Axon.Loop.train_step/4`.
 
+### Bug Fixes
+
+* Layer state such as batch norm statistics is no longer lost when a node is reached again after a stateful branch, as in `Axon.residual/4`
+
 ## v0.9.0 (2026-09-21)
 
 ### Enhancements
