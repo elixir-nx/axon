@@ -8,7 +8,15 @@
 
 ### Bug Fixes
 
-* Layer state such as batch norm statistics is no longer lost when a node is reached again after a stateful branch, as in `Axon.residual/4`
+* Reusing a node after a stateful branch, as in `Axon.residual/4`, now preserves newer updates to batch normalization statistics and dropout keys
+* `Axon.block/2` now respects training mode. Each application advances shared state in traversal order. Reusing an output leaves state unchanged
+
+### Existing checkpoints
+
+If a block contains dropout, older checkpoints may lack random keys. Before resuming training, pass the loaded model state through the training initializer with `init_fn.(input, loaded_state)`. This preserves trained values and adds missing keys. `Axon.Loop.run/4` does this for an initial model state. For `Axon.Loop.from_state/2`, update the saved `step_state.model_state` first.
+
+* Inside blocks, batch normalization previously used stored statistics even during training. Inference is unchanged. Recalibrating these layers alone can change learned predictions. Validate after resuming training or retrain if needed
+* Outside blocks, affected branches used batch statistics during training but may have stale running statistics. Validate existing checkpoints and recalibrate affected layers or retrain as needed
 
 ## v0.9.0 (2026-09-21)
 

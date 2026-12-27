@@ -897,6 +897,12 @@ defmodule Axon do
       # invoke with a list
       reused_block.([x, y, z])
 
+  In training mode, applications of the same block share layer state.
+  Each application uses the running statistics and random keys left by the
+  previous application in graph traversal order. Reusing the output of one
+  application does not update its state again. For independent statistics
+  or random keys, create separate blocks with distinct names.
+
   Blocks prefix subgraph parameters with their name and a dot. As with other
   Axon layers, if a name is not explicitly provided, one will be dynamically
   generated.
