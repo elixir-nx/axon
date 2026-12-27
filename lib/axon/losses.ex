@@ -1025,7 +1025,7 @@ defmodule Axon.Losses do
     * `:reduction` - reduction mode. One of `:mean`, `:sum`, or `:none`.
       Defaults to `:none`.
 
-    * `:quantile` - the quantile to predict, strictly between 0 and 1.
+    * `:quantile` - the quantile to predict, between 0 and 1 inclusive.
       Defaults to `0.5`.
 
   ## Examples
@@ -1053,11 +1053,20 @@ defmodule Axon.Losses do
   defn quantile(y_true, y_pred, opts \\ []) do
     opts = keyword!(opts, reduction: :none, quantile: 0.5)
 
-    quantile = opts[:quantile]
+    quantile = validate_quantile!(opts[:quantile])
     error = y_true - y_pred
 
     Nx.max(quantile * error, (quantile - 1) * error)
     |> reduction(opts[:reduction])
+  end
+
+  deftransformp validate_quantile!(quantile) do
+    unless is_number(quantile) and quantile >= 0 and quantile <= 1 do
+      raise ArgumentError,
+            "expected :quantile to be a number between 0 and 1 inclusive, got: #{inspect(quantile)}"
+    end
+
+    quantile
   end
 
   @doc """

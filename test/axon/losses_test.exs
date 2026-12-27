@@ -262,6 +262,22 @@ defmodule Axon.LossesTest do
   end
 
   describe "quantile" do
+    test "accepts both endpoints" do
+      y_true = Nx.tensor([1.0, 0.0])
+      y_pred = Nx.tensor([0.0, 1.0])
+
+      assert_all_close(Axon.Losses.quantile(y_true, y_pred, quantile: 0), Nx.tensor([0.0, 1.0]))
+      assert_all_close(Axon.Losses.quantile(y_true, y_pred, quantile: 1), Nx.tensor([1.0, 0.0]))
+    end
+
+    test "rejects invalid quantiles" do
+      for quantile <- [-0.1, 1.1, :invalid] do
+        assert_raise ArgumentError, ~r/expected :quantile/, fn ->
+          Axon.Losses.quantile(Nx.tensor([1.0]), Nx.tensor([0.0]), quantile: quantile)
+        end
+      end
+    end
+
     test "charges the quantile for under-prediction and its complement for over-prediction" do
       y_true = Nx.tensor([10.0, 10.0])
       y_pred = Nx.tensor([8.0, 12.0])
