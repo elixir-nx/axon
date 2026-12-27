@@ -370,10 +370,7 @@ defmodule Axon.Loop do
 
     objective_fn = fn trainable_parameters, model_state, loss_scale_state, inp, tar ->
       # hack to use trainable parameters as grad
-      model_state =
-        update_in(model_state, [Access.key!(:data)], fn data ->
-          tree_merge(data, trainable_parameters, fn _, _, v -> v end)
-        end)
+      model_state = Axon.ModelState.update(model_state, trainable_parameters)
 
       model_out = forward_model_fn.(model_state, inp)
       unscaled_loss = loss_fn.(tar, model_out.prediction)
@@ -495,27 +492,6 @@ defmodule Axon.Loop do
                 "and initialize the full optimizer state in init_fn"
       end)
     end
-  end
-
-  defp tree_merge(lhs, rhs, fun) do
-    Enum.reduce(lhs, %{}, fn {key, val_lhs}, acc ->
-      case Map.get(rhs, key) do
-        nil ->
-          Map.put(acc, key, val_lhs)
-
-        %Nx.Tensor{} = val_rhs ->
-          new_val = fun.(key, val_lhs, val_rhs)
-          Map.put(acc, key, new_val)
-
-        val_rhs when is_map(val_lhs) and is_map(val_rhs) ->
-          updated_val = tree_merge(val_lhs, val_rhs, fun)
-          Map.put(acc, key, updated_val)
-
-        val_rhs ->
-          new_val = fun.(key, val_lhs, val_rhs)
-          Map.put(acc, key, new_val)
-      end
-    end)
   end
 
   defp raise_bad_training_inputs!(data, state) do
@@ -1103,8 +1079,11 @@ defmodule Axon.Loop do
     validation_loop = fn %State{metrics: metrics, step_state: step_state} = state ->
       %{model_state: model_state} = step_state
 
+      # The evaluator reuses the loop's metrics as they were declared, with
+      # their accumulators and transforms, rather than re-registering the raw
+      # metric functions with the defaults.
       %State{metrics: %{0 => validation_metrics}} =
-        Enum.reduce(metric_fns, evaluator, fn {k, {_, v}}, loop -> metric(loop, v, k) end)
+        %Loop{evaluator | metrics: metric_fns}
         |> run(validation_data, model_state)
 
       metrics =

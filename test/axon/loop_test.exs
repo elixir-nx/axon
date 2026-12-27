@@ -568,6 +568,90 @@ defmodule Axon.LoopTest do
       assert_all_close(state.model_state.data["instance_norm"]["mean"], Nx.broadcast(0.9, {8}))
       assert_all_close(state.model_state.data["instance_norm"]["var"], Nx.broadcast(0.1, {8}))
     end
+
+    test "train_step/3 updates only trainable parameters" do
+      model =
+        Axon.input("input")
+        |> Axon.dense(3, name: "dense_0")
+        |> Axon.tanh()
+        |> Axon.dense(2, name: "dense_1")
+
+      inp = Nx.iota({4, 4}, type: :f32)
+      tar = Nx.iota({4, 2}, type: :f32)
+
+      {init_fn, step_fn} = Axon.Loop.train_step(model, :mean_squared_error, :sgd)
+
+      state = init_fn.({inp, tar}, Axon.ModelState.empty())
+
+      frozen_model_state =
+        Axon.ModelState.freeze(state.model_state, fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+
+      new_state = step_fn.({inp, tar}, %{state | model_state: frozen_model_state})
+
+      # frozen parameters are not in the gradient, so they must come back
+      # untouched from the merge
+      assert_equal(
+        new_state.model_state.data["dense_0"]["kernel"],
+        frozen_model_state.data["dense_0"]["kernel"]
+      )
+
+      assert_equal(
+        new_state.model_state.data["dense_0"]["bias"],
+        frozen_model_state.data["dense_0"]["bias"]
+      )
+
+      assert_not_equal(
+        new_state.model_state.data["dense_1"]["kernel"],
+        frozen_model_state.data["dense_1"]["kernel"]
+      )
+
+      assert_not_equal(
+        new_state.model_state.data["dense_1"]["bias"],
+        frozen_model_state.data["dense_1"]["bias"]
+      )
+
+      # the model state metadata must survive the update
+      assert new_state.model_state.parameters == frozen_model_state.parameters
+      assert new_state.model_state.frozen_parameters == frozen_model_state.frozen_parameters
+    end
+
+    test "train_step/3 updates nested parameters" do
+      block = Axon.block(&Axon.dense(&1, 4, name: "inner"), name: "block")
+
+      model =
+        Axon.input("input")
+        |> block.()
+        |> Axon.tanh()
+        |> block.()
+        |> Axon.batch_norm(name: "norm")
+        |> Axon.dense(2, name: "out")
+
+      inp = Nx.iota({4, 4}, type: :f32)
+      tar = Nx.iota({4, 2}, type: :f32)
+
+      {init_fn, step_fn} = Axon.Loop.train_step(model, :mean_squared_error, :sgd)
+
+      state = init_fn.({inp, tar}, Axon.ModelState.empty())
+      new_state = step_fn.({inp, tar}, state)
+
+      # nested trainable parameters are updated
+      assert_not_equal(
+        new_state.model_state.data["block"]["inner"]["kernel"],
+        state.model_state.data["block"]["inner"]["kernel"]
+      )
+
+      # state is updated alongside the nested parameters
+      assert_not_equal(
+        new_state.model_state.data["norm"]["mean"],
+        state.model_state.data["norm"]["mean"]
+      )
+
+      assert new_state.model_state.parameters == state.model_state.parameters
+      assert new_state.model_state.state == state.model_state.state
+    end
   end
 
   describe "metrics" do
@@ -1517,6 +1601,27 @@ defmodule Axon.LoopTest do
   end
 
   describe "validate" do
+    test "keeps a metric's accumulator and transform" do
+      model = Axon.input("input", shape: {nil, 1})
+
+      # the metric looks at the targets only and sums them across batches
+      sum_targets = fn y_true -> Nx.sum(y_true) end
+
+      loop =
+        model
+        |> Loop.trainer(:mean_squared_error, :sgd, log: 0)
+        |> Loop.metric(sum_targets, "target_sum", :running_sum, [:y_true])
+        |> Loop.validate(model, [
+          {Nx.tensor([[1.0]]), Nx.tensor([[2.0]])},
+          {Nx.tensor([[1.0]]), Nx.tensor([[3.0]])}
+        ])
+
+      assert %State{metrics: %{0 => metrics}} =
+               Loop.run(loop, [{Nx.tensor([[1.0]]), Nx.tensor([[1.0]])}], %{}, epochs: 1)
+
+      assert_equal(metrics["validation_target_sum"], Nx.tensor(5.0))
+    end
+
     test "adds validation_* metrics to metrics map" do
       model = Axon.input("input") |> Axon.dense(1)
 
@@ -1932,6 +2037,77 @@ defmodule Axon.LoopTest do
         assert %{scale: lr} = elem(optimizer_state, 0)
         assert_all_close(lr, Nx.tensor(-2.5))
       end)
+    end
+  end
+
+  describe "frozen parameters" do
+    test "Axon.ModelState.freeze/2 keeps frozen layers unchanged during trainer/run" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.layer_norm(name: "norm_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      state0 = init_fn.(Nx.template({1, 3}, :f32), Axon.ModelState.empty())
+
+      frozen =
+        Axon.ModelState.freeze(state0, fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+
+      data = [{Nx.tensor([[0.1, 0.2, 0.3]]), Nx.tensor([[1.0]])}]
+
+      %State{step_state: %{model_state: final, optimizer_state: optimizer_state}} =
+        model
+        |> Loop.trainer(:mean_squared_error, Polaris.Optimizers.adam(learning_rate: 0.1), log: 0)
+        |> Loop.run(data, frozen, epochs: 1)
+
+      assert Enum.sort(final.frozen_parameters["dense_0"]) == ["bias", "kernel"]
+      refute Map.has_key?(final.frozen_parameters, "dense_1")
+      refute Map.has_key?(final.frozen_parameters, "norm_0")
+
+      assert_equal(final.data["dense_0"]["kernel"], frozen.data["dense_0"]["kernel"])
+      assert_equal(final.data["dense_0"]["bias"], frozen.data["dense_0"]["bias"])
+
+      refute Nx.to_number(
+               Nx.all_close(final.data["dense_1"]["kernel"], frozen.data["dense_1"]["kernel"])
+             ) ==
+               1
+
+      {_scale, %{mu: mu, nu: nu}} = optimizer_state
+      refute Map.has_key?(mu, "dense_0")
+      refute Map.has_key?(nu, "dense_0")
+      assert Map.has_key?(mu, "dense_1")
+      assert Map.has_key?(mu, "norm_0")
+    end
+
+    test "train_step init does not allocate Adam state for frozen parameters" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      state0 = init_fn.(Nx.template({1, 3}, :f32), Axon.ModelState.empty())
+
+      frozen =
+        Axon.ModelState.freeze(state0, fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+
+      {step_init_fn, _} =
+        Loop.train_step(model, :mean_squared_error, Polaris.Optimizers.adam(learning_rate: 0.1))
+
+      step_state = step_init_fn.({Nx.tensor([[0.1, 0.2, 0.3]]), Nx.tensor([[1.0]])}, frozen)
+
+      assert Enum.sort(step_state.model_state.frozen_parameters["dense_0"]) == ["bias", "kernel"]
+
+      {_scale, %{mu: mu}} = step_state.optimizer_state
+      refute Map.has_key?(mu, "dense_0")
+      assert Map.has_key?(mu, "dense_1")
     end
   end
 end

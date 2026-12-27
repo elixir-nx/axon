@@ -6449,4 +6449,318 @@ defmodule CompilerTest do
       end
     end
   end
+
+  describe "init with frozen model state" do
+    @tag :capture_log
+    test "respects tensor freezes alongside a partially frozen composite parameter" do
+      weights =
+        Axon.parameter("weights", fn input -> Nx.template(Nx.shape(input), :f32) end,
+          initializer: fn shape, _, _ ->
+            %{"a" => Nx.broadcast(1.0, shape), "b" => Nx.broadcast(2.0, shape)}
+          end
+        )
+
+      bias = Axon.param("bias", {3}, initializer: :zeros)
+
+      model =
+        Axon.layer(
+          fn input, weights, bias, _ ->
+            input |> Nx.multiply(weights["a"]) |> Nx.add(weights["b"]) |> Nx.add(bias)
+          end,
+          [Axon.input("x"), weights, bias],
+          name: "mixed"
+        )
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state = init_fn.(template, ModelState.empty())
+      assert_equal(ModelState.trainable_parameters(state), state.data)
+
+      frozen = ModelState.freeze(state, &(&1 == ["mixed", "weights", "a"]))
+      reinited = init_fn.(template, frozen)
+      {_, expected} = pop_in(state.data, ["mixed", "weights", "a"])
+      assert_equal(ModelState.trainable_parameters(reinited), expected)
+
+      model = Axon.freeze(model, &(&1.name == "bias"))
+      {init_fn, _} = Axon.build(model)
+      reinited = init_fn.(template, frozen)
+      {_, expected} = pop_in(expected, ["mixed", "bias"])
+      assert_equal(ModelState.trainable_parameters(reinited), expected)
+    end
+
+    test "preserves frozen_parameters from Axon.ModelState.freeze/2" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.layer_norm(name: "norm_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{"dense_0" => ["bias", "kernel"]}
+      assert_equal(reinited.data["dense_0"], frozen.data["dense_0"])
+    end
+
+    @tag :capture_log
+    test "unions graph-level Axon.freeze/2 flags with ModelState.freeze/2" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+        |> Axon.freeze(fn %{name: name} -> name == "kernel" end)
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["dense_1" | _] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "dense_0" => ["kernel"],
+               "dense_1" => ["bias", "kernel"]
+             }
+    end
+
+    test "preserves nested frozen_parameters for block layers" do
+      block = Axon.block(fn x -> Axon.dense(x, 2, name: "inner_dense") end, name: "block_0")
+      model = block.(Axon.input("x", shape: {nil, 3}))
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+      frozen = ModelState.freeze(state0)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "block_0" => %{"inner_dense" => ["bias", "kernel"]}
+             }
+    end
+
+    test "preserves nested frozen_parameters for composite LSTM parameters" do
+      model =
+        Axon.input("x", shape: {nil, 4, 3})
+        |> Axon.lstm(2, name: "lstm_0")
+        |> Axon.container()
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 4, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["lstm_0", "bias" | _] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "lstm_0" => %{"bias" => ["bf", "bg", "bi", "bo"]}
+             }
+    end
+
+    @tag :capture_log
+    test "unions graph-frozen composite parameters with a partial ModelState freeze" do
+      model =
+        Axon.input("x", shape: {nil, 4, 3})
+        |> Axon.lstm(2, name: "lstm_0")
+        |> Axon.container()
+        |> Axon.freeze(fn %{name: name} -> name == "input_kernel" end)
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 4, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["lstm_0", "bias", "bf"] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+      trainable = ModelState.trainable_parameters(reinited)
+      trainable_bias = trainable["lstm_0"]["bias"]
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "lstm_0" => %{
+                 "bias" => ["bf"],
+                 "input_kernel" => ["wif", "wig", "wii", "wio"]
+               }
+             }
+
+      assert Map.has_key?(trainable_bias, "bg")
+      assert Map.has_key?(trainable_bias, "bi")
+      assert Map.has_key?(trainable_bias, "bo")
+      refute Map.has_key?(trainable_bias, "bf")
+      refute Map.has_key?(trainable["lstm_0"], "input_kernel")
+      assert Map.has_key?(trainable["lstm_0"], "hidden_kernel")
+    end
+
+    @tag :capture_log
+    test "graph-frozen composite parameters receive zero gradients" do
+      model =
+        Axon.input("x", shape: {nil, 4, 3})
+        |> Axon.lstm(2, name: "lstm_0")
+        |> Axon.container()
+        |> Axon.freeze(fn %{name: name} -> name == "input_kernel" end)
+
+      {init_fn, predict_fn} = Axon.build(model)
+      input = random({1, 4, 3})
+      state = init_fn.(input, ModelState.empty())
+
+      grads =
+        Nx.Defn.jit(fn inp, model_state ->
+          Nx.Defn.grad(model_state, fn state ->
+            {seq, _carry} = predict_fn.(state, %{"x" => inp})
+            Nx.sum(seq)
+          end)
+        end).(input, state)
+
+      for gate <- ["wif", "wig", "wii", "wio"] do
+        assert_equal(
+          grads.data["lstm_0"]["input_kernel"][gate],
+          Nx.broadcast(0.0, Nx.shape(state.data["lstm_0"]["input_kernel"][gate]))
+        )
+      end
+
+      refute Nx.to_number(Nx.all(Nx.equal(grads.data["lstm_0"]["hidden_kernel"]["whi"], 0.0))) ==
+               1
+    end
+
+    @tag :capture_log
+    @tag timeout: 5_000
+    test "mixed list and nested map freezes on unknown or non-map keys do not hang" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+        |> Axon.freeze(fn %{name: name} -> name == "kernel" end)
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      crafted = %{
+        state0
+        | frozen_parameters: %{
+            "dense_0" => %{
+              "kernel" => %{"nested" => ["x"]},
+              "bias" => ["bias"],
+              "missing_child" => ["bias"]
+            },
+            "dense_1" => ["kernel"],
+            "missing" => %{"bias" => ["bf"]}
+          }
+      }
+
+      task = Task.async(fn -> init_fn.(template, crafted) end)
+
+      reinited =
+        case Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill) do
+          {:ok, result} -> result
+          _ -> flunk("init_fn hung or crashed while merging mixed frozen_parameters")
+        end
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "dense_0" => ["bias", "kernel"],
+               "dense_1" => ["kernel"]
+             }
+    end
+
+    test "ignores unexpected frozen parameter keys and accepts empty or plain-map init state" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        state0
+        |> ModelState.freeze(fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+        |> Map.update!(:frozen_parameters, &Map.put(&1, "missing_layer", ["kernel"]))
+
+      log =
+        capture_log(fn ->
+          reinited = init_fn.(template, frozen)
+          send(self(), {:reinited, reinited})
+        end)
+
+      assert_receive {:reinited, reinited}
+      assert sorted_frozen(reinited.frozen_parameters) == %{"dense_0" => ["bias", "kernel"]}
+      assert log =~ "unexpected key in the frozen parameters map"
+
+      empty = init_fn.(template, ModelState.empty())
+      assert empty.frozen_parameters == %{}
+
+      from_map = init_fn.(template, frozen.data)
+      assert from_map.frozen_parameters == %{}
+      assert_equal(from_map.data["dense_0"], frozen.data["dense_0"])
+    end
+  end
+
+  describe "layer state in graphs with shared nodes" do
+    test "is kept when a node is reached again after a stateful branch" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+      input = Axon.input("input", shape: {nil, 2})
+      branch = &Axon.batch_norm(&1, name: "bn")
+
+      models = [
+        Axon.add(input, branch.(input)),
+        Axon.add(branch.(input), input),
+        Axon.residual(input, branch),
+        Axon.concatenate([branch.(input), input])
+      ]
+
+      for model <- models do
+        {init_fn, predict_fn} = Axon.build(model, mode: :train)
+        assert %{state: state} = predict_fn.(init_fn.(x, ModelState.empty()), x)
+        assert %{"bn" => %{"mean" => mean}} = state
+        assert_all_close(mean, Nx.tensor([1.8, 3.6]))
+      end
+    end
+
+    test "is kept for every branch of a shared stateful node" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+
+      shared =
+        Axon.input("input", shape: {nil, 2})
+        |> Axon.batch_norm(name: "shared")
+
+      model = Axon.residual(shared, &Axon.batch_norm(&1, name: "branch"))
+
+      {init_fn, predict_fn} = Axon.build(model, mode: :train)
+      assert %{state: state} = predict_fn.(init_fn.(x, ModelState.empty()), x)
+      assert Enum.sort(Map.keys(state)) == ["branch", "shared"]
+    end
+  end
+
+  defp sorted_frozen(frozen) when is_map(frozen) do
+    Map.new(frozen, fn
+      {key, names} when is_list(names) -> {key, Enum.sort(names)}
+      {key, nested} -> {key, sorted_frozen(nested)}
+    end)
+  end
 end
