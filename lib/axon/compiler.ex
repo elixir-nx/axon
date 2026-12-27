@@ -534,16 +534,16 @@ defmodule Axon.Compiler do
     key = {:predict_cache, parent_id}
 
     case result_cache do
-      %{^key => {expr, cached_state}} ->
-        # The cached state only covers the layers below this node, so keep
-        # what was accumulated from its siblings in the meantime
-        {expr, {Map.merge(cached_state, state), result_cache}}
+      %{^key => expr} ->
+        # The first visit already applied this node's updates. Reuse its
+        # output without replaying state over more recent updates.
+        {expr, {state, result_cache}}
 
       %{} ->
         {expr, {state, result_cache}} =
           cache[parent_id][:predict].(params, inputs, state, cache, result_cache, fn_stacktrace)
 
-        {expr, {state, Map.put(result_cache, key, {expr, state})}}
+        {expr, {state, Map.put(result_cache, key, expr)}}
     end
   end
 
@@ -715,7 +715,7 @@ defmodule Axon.Compiler do
 
         %{} ->
           inputs = Enum.with_index(parents, fn _, i -> Axon.input("subgraph#{i}") end)
-          funs = build(apply(block_fun, inputs), debug?: config.debug?)
+          funs = build(apply(block_fun, inputs), debug?: config.debug?, mode: config.mode)
           name = name_fn.(:block, op_counts)
           op_counts = Map.update(op_counts, :block, 1, fn x -> x + 1 end)
           {funs, name, Map.put(block_cache, block_id, {funs, name}), op_counts}
@@ -750,14 +750,27 @@ defmodule Axon.Compiler do
       if none? do
         {%Axon.None{}, {state, result_cache}}
       else
-        block_params = params[block_name] || %{}
+        block_params = Axon.ModelState.new(params[block_name] || %{})
+
+        # Distinct applications share parameters and consume the previous
+        # application's state, including any updated random keys.
+        block_params =
+          case state do
+            %{^block_name => updates} ->
+              Axon.ModelState.merge(block_params, Axon.ModelState.new(updates), fn _, _, new ->
+                new
+              end)
+
+            %{} ->
+              block_params
+          end
 
         inputs =
           layer_inputs
           |> Enum.with_index()
           |> Map.new(fn {input, i} -> {"subgraph#{i}", input} end)
 
-        result = apply(block_predict_fun, [Axon.ModelState.new(block_params), inputs])
+        result = apply(block_predict_fun, [block_params, inputs])
 
         {out_result, out_state} =
           case result do
@@ -1281,10 +1294,10 @@ defmodule Axon.Compiler do
     # Recurse graph inputs and invoke cache to get parent results,
     # state, and result_cache and then apply dtype policy and hooks
     # to each input
-    {layer_inputs, {parent_state, result_cache, none?}} =
+    {layer_inputs, {state, result_cache, none?}} =
       Enum.map_reduce(
         parent_ids,
-        {%{}, result_cache, false},
+        {init_state, result_cache, false},
         fn parent_id, {state, result_cache, none?} ->
           {layer_input, {state, result_cache}} =
             call_predict_cache(
@@ -1307,11 +1320,6 @@ defmodule Axon.Compiler do
           {layer_input, {state, result_cache, none?}}
         end
       )
-
-    # there's an issue where stateful layers can have the same input,
-    # which means that if they're in the same container the "parent" state
-    # will get wiped out. This happens with RNNs, so we fix that here
-    state = Map.merge(init_state, parent_state)
 
     if none? do
       {%Axon.None{}, {state, result_cache}}

@@ -6722,6 +6722,89 @@ defmodule CompilerTest do
   end
 
   describe "layer state in graphs with shared nodes" do
+    test "a cached node under a fresh parent cannot replay an older update" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+      input = Axon.input("input")
+      first = Axon.batch_norm(input, name: "bn")
+      second = input |> Axon.nx(&Nx.multiply(&1, 10)) |> Axon.batch_norm(name: "bn")
+
+      for last <- [first, Axon.relu(first)] do
+        model = Axon.container({first, second, last})
+        {init, predict} = Axon.build(model, mode: :train)
+        %{state: state} = predict.(init.(x, ModelState.empty()), x)
+        assert_all_close(state["bn"]["mean"], Nx.tensor([18.0, 36.0]))
+      end
+    end
+
+    test "shared block updates running statistics once per application" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+      input = Axon.input("input")
+      block = Axon.block(&Axon.batch_norm(&1, name: "bn"), name: "shared")
+      a = block.(input)
+      b = block.(Axon.nx(input, &Nx.multiply(&1, 10)))
+
+      for {first, second, expected} <- [{a, b, [18.18, 36.36]}, {b, a, [3.6, 7.2]}] do
+        model = Axon.container({first, Axon.relu(second), Axon.relu(first)})
+        {init, predict} = Axon.build(model, mode: :train)
+        params = init.(x, ModelState.empty())
+        %{state: state} = predict.(params, x)
+        updated = ModelState.update(params, %{}, state)
+        assert_all_close(updated.data["shared"]["bn"]["mean"], Nx.tensor(expected))
+      end
+    end
+
+    test "shared dropout advances on distinct applications and reuses a cached output" do
+      x = Nx.broadcast(1.0, {4, 64})
+      input = Axon.input("input")
+      block = Axon.block(&Axon.dropout(&1, seed: 42, name: "drop"), name: "shared")
+      a = block.(input)
+      model = Axon.container({a, block.(input), a})
+      {init, predict} = Axon.build(model, mode: :train)
+      params = init.(x, ModelState.empty())
+      %{prediction: {first, second, cached}, state: state} = predict.(params, x)
+      assert_equal(first, cached)
+      refute Nx.to_flat_list(first) == Nx.to_flat_list(second)
+      updated = ModelState.update(params, %{}, state)
+      %{prediction: {next, _, _}} = predict.(updated, x)
+      refute Nx.to_flat_list(second) == Nx.to_flat_list(next)
+      for output <- Tuple.to_list(Axon.predict(model, updated, x)), do: assert_equal(output, x)
+    end
+
+    test "blocks follow the build mode" do
+      x = Nx.broadcast(1.0, {4, 64})
+      block = Axon.block(&Axon.dropout(&1, rate: 0.5, seed: 42))
+      model = block.(Axon.input("input"))
+
+      {init, predict} = Axon.build(model, mode: :train)
+      %{prediction: trained} = predict.(init.(x, ModelState.empty()), x)
+      refute Nx.to_flat_list(trained) == Nx.to_flat_list(x)
+
+      {init, predict} = Axon.build(model)
+      assert_equal(predict.(init.(x, ModelState.empty()), x), x)
+    end
+
+    test "a train step persists the state of shared and nested blocks" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+      input = Axon.input("input")
+      inner = Axon.block(&Axon.batch_norm(&1, name: "bn"), name: "inner")
+      outer = Axon.block(&(&1 |> inner.() |> inner.()), name: "outer")
+
+      model =
+        Axon.add(outer.(input), outer.(Axon.nx(input, fn v -> Nx.multiply(v, 10) end)))
+        |> Axon.dense(2)
+
+      {init, step} =
+        Axon.Loop.train_step(model, :mean_squared_error, Polaris.Optimizers.sgd())
+
+      state = step.({x, x}, init.({x, x}, ModelState.empty()))
+
+      # inner sees x, its normalized output, 10x and that normalized output
+      assert_all_close(
+        state.model_state.data["outer"]["inner"]["bn"]["mean"],
+        Nx.tensor([1.8018, 3.6036])
+      )
+    end
+
     test "is kept when a node is reached again after a stateful branch" do
       x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
       input = Axon.input("input", shape: {nil, 2})
