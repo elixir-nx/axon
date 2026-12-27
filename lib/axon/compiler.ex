@@ -399,8 +399,6 @@ defmodule Axon.Compiler do
     end)
   end
 
-  defp composite_data?(_), do: false
-
   defp nested_data(%{} = data, key) when not is_struct(data), do: Map.get(data, key)
   defp nested_data(_data, _key), do: nil
 
@@ -421,6 +419,8 @@ defmodule Axon.Compiler do
   end
 
   defp valid_frozen_parameters(_frozen, _data), do: %{}
+
+  defp valid_frozen_value([], nested) when is_struct(nested), do: []
 
   defp valid_frozen_value(names, nested) when is_list(names) and is_map(nested) do
     kept = Enum.filter(names, &Map.has_key?(nested, &1))

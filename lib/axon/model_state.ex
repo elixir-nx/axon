@@ -143,7 +143,7 @@ defmodule Axon.ModelState do
                }) do
     parameters
     |> align_parameter_access(data)
-    |> tree_diff(align_frozen_access(frozen || %{}, data))
+    |> tree_diff(align_parameter_access(frozen || %{}, data))
     |> then(&tree_get(data, &1))
   end
 
@@ -313,6 +313,10 @@ defmodule Axon.ModelState do
           # Skip shared parameters - they reference another parameter
           acc
 
+        # An expanded composite parameter can have a tensor sibling at this level.
+        %{^key => val} when is_struct(val) and value == [] ->
+          Map.put(acc, key, val)
+
         %{^key => val} ->
           tree = tree_get(val, value)
           if map_size(tree) == 0, do: acc, else: Map.put(acc, key, tree)
@@ -347,28 +351,6 @@ defmodule Axon.ModelState do
   end
 
   defp align_parameter_access(access, _data), do: access
-
-  defp align_frozen_access(frozen, data) when is_map(frozen) and is_map(data) do
-    if is_struct(data) do
-      frozen
-    else
-      Map.new(frozen, fn {key, value} ->
-        {key, align_frozen_access(value, Map.get(data, key))}
-      end)
-    end
-  end
-
-  defp align_frozen_access(names, data) when is_list(names) do
-    if composite_data?(data) do
-      Map.new(names, fn name ->
-        {name, freeze_all_access(Map.get(data, name))}
-      end)
-    else
-      names
-    end
-  end
-
-  defp align_frozen_access(frozen, _data), do: frozen
 
   defp freeze_all_access(%{} = data) when not is_struct(data) do
     if composite_data?(data) do

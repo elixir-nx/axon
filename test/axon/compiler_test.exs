@@ -6451,6 +6451,43 @@ defmodule CompilerTest do
   end
 
   describe "init with frozen model state" do
+    @tag :capture_log
+    test "respects tensor freezes alongside a partially frozen composite parameter" do
+      weights =
+        Axon.parameter("weights", fn input -> Nx.template(Nx.shape(input), :f32) end,
+          initializer: fn shape, _, _ ->
+            %{"a" => Nx.broadcast(1.0, shape), "b" => Nx.broadcast(2.0, shape)}
+          end
+        )
+
+      bias = Axon.param("bias", {3}, initializer: :zeros)
+
+      model =
+        Axon.layer(
+          fn input, weights, bias, _ ->
+            input |> Nx.multiply(weights["a"]) |> Nx.add(weights["b"]) |> Nx.add(bias)
+          end,
+          [Axon.input("x"), weights, bias],
+          name: "mixed"
+        )
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state = init_fn.(template, ModelState.empty())
+      assert_equal(ModelState.trainable_parameters(state), state.data)
+
+      frozen = ModelState.freeze(state, &(&1 == ["mixed", "weights", "a"]))
+      reinited = init_fn.(template, frozen)
+      {_, expected} = pop_in(state.data, ["mixed", "weights", "a"])
+      assert_equal(ModelState.trainable_parameters(reinited), expected)
+
+      model = Axon.freeze(model, &(&1.name == "bias"))
+      {init_fn, _} = Axon.build(model)
+      reinited = init_fn.(template, frozen)
+      {_, expected} = pop_in(expected, ["mixed", "bias"])
+      assert_equal(ModelState.trainable_parameters(reinited), expected)
+    end
+
     test "preserves frozen_parameters from Axon.ModelState.freeze/2" do
       model =
         Axon.input("x", shape: {nil, 3})
