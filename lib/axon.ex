@@ -4637,6 +4637,9 @@ defmodule Axon do
     * `:global_layer_options` - a keyword list of options passed to
       layers that accept said options
 
+    * `:seed` - seed for random parameter initialization. Keys are derived
+      from the resolved layer and parameter names. Defaults to the system time.
+
     * `:validate_inputs` - if `true`, raises when an input does not match
       the `:shape` declared in `input/2`, in both `init_fn` and `predict_fn`.
       Set to `false` to treat declared shapes as hints. Defaults to `true`
