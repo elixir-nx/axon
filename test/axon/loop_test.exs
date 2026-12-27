@@ -267,6 +267,285 @@ defmodule Axon.LoopTest do
       end)
     end
 
+    test "dynamic loss scaling skips non-finite updates and resumes on the next batch" do
+      model = Axon.input("input", shape: {nil, 1}) |> Axon.dense(1, kernel_initializer: :zeros)
+      {init, step} = Loop.train_step(model, :mean_squared_error, :adam, loss_scale: :dynamic)
+      input = Nx.tensor([[1.0]])
+      batch = {input, Nx.tensor([[1.0]])}
+      state = step.(batch, init.(batch, Axon.ModelState.empty()))
+      expected = step.(batch, state)
+
+      assert_not_equal(
+        expected.model_state.data["dense_0"]["kernel"],
+        state.model_state.data["dense_0"]["kernel"]
+      )
+
+      for target <- [:infinity, :nan] do
+        skipped = step.({input, Nx.tensor([[target]])}, state)
+        assert_equal(skipped.loss_scale_state.loss_scale, Nx.tensor(16_384.0))
+        assert_equal(skipped.loss_scale_state.counter, Nx.tensor(0))
+        assert_equal(skipped.model_state.data, state.model_state.data)
+        assert Nx.to_template(skipped.optimizer_state) == Nx.to_template(state.optimizer_state)
+        assert_equal(skipped.optimizer_state, state.optimizer_state)
+
+        resumed = step.(batch, skipped)
+        assert_equal(resumed.model_state.data, expected.model_state.data)
+        assert Nx.to_template(resumed.optimizer_state) == Nx.to_template(expected.optimizer_state)
+        assert_equal(resumed.optimizer_state, expected.optimizer_state)
+      end
+    end
+
+    test "dynamic loss scaling skips the whole update if one vectorized gradient overflows" do
+      initializer = fn shape, type ->
+        Nx.broadcast(Nx.tensor(0, type: type), Tuple.insert_at(shape, 0, 2))
+        |> Nx.vectorize(:member)
+      end
+
+      model =
+        Axon.input("x", shape: {nil, 1})
+        |> Axon.dense(1, use_bias: false, kernel_initializer: initializer)
+        |> Axon.nx(&Nx.devectorize/1)
+
+      # Each member's update depends on both gradients.
+      update = fn grads, state, _ ->
+        updates =
+          Nx.Defn.Composite.traverse(grads, fn g ->
+            mean = g |> Nx.devectorize(keep_names: false) |> Nx.mean(axes: [0])
+            Nx.multiply(Nx.add(g, mean), -0.005)
+          end)
+
+        {updates, %{count: Nx.add(state.count, 1)}}
+      end
+
+      batch = fn target -> {Nx.tensor([[1.0]]), Nx.tensor([[[1.0]], [[target]]])} end
+
+      # Adam's first update adds the member axis to both moment buffers.
+      {init, step} = Loop.train_step(model, :mean_squared_error, :adam, loss_scale: :dynamic)
+      state = init.(batch.(1.0), Axon.ModelState.empty())
+
+      assert_raise RuntimeError, ~r/stable.*init_fn/, fn ->
+        step.(batch.(:nan), state)
+      end
+
+      for optimizer <- [:sgd, {fn _ -> %{count: Nx.tensor(0)} end, update}] do
+        {init, step} =
+          Loop.train_step(model, :mean_squared_error, optimizer, loss_scale: :dynamic)
+
+        state = init.(batch.(1.0), Axon.ModelState.empty())
+        normal = step.(batch.(1.0), state)
+        kernel = normal.model_state.data["dense_0"]["kernel"]
+        assert kernel.vectorized_axes == [member: 2]
+        assert_all_close(Nx.devectorize(kernel), Nx.tensor([[[0.01]], [[0.01]]]))
+        template = Nx.to_template(state.optimizer_state)
+        assert Nx.to_template(normal.optimizer_state) === template
+
+        for target <- [:nan, :infinity] do
+          skipped = step.(batch.(target), state)
+          assert_equal(skipped.model_state.data, state.model_state.data)
+          assert Nx.to_template(skipped.optimizer_state) === template
+          assert_equal(skipped.optimizer_state, state.optimizer_state)
+          assert Nx.to_number(skipped.loss_scale_state.loss_scale) == 16_384.0
+          assert Nx.to_number(skipped.loss_scale_state.counter) == 0
+
+          resumed = step.(batch.(1.0), skipped)
+          assert_equal(resumed.model_state.data, normal.model_state.data)
+          assert Nx.to_template(resumed.optimizer_state) === template
+          assert_equal(resumed.optimizer_state, normal.optimizer_state)
+          assert Nx.to_number(resumed.loss_scale_state.counter) == 1
+        end
+      end
+    end
+
+    test "dynamic loss scaling still skips an overflow at the minimum scale" do
+      model = Axon.input("input", shape: {nil, 1}) |> Axon.dense(1, kernel_initializer: :zeros)
+      scale = Axon.LossScale.dynamic(init_scale: 1, min_loss_scale: 1)
+      {init, step} = Loop.train_step(model, :mean_squared_error, :sgd, loss_scale: scale)
+      input = Nx.tensor([[1.0]])
+      state = init.({input, input}, Axon.ModelState.empty())
+
+      skipped = step.({input, Nx.tensor([[:nan]])}, state)
+      assert_equal(skipped.loss_scale_state.loss_scale, Nx.tensor(1.0))
+      assert_equal(skipped.model_state.data, state.model_state.data)
+    end
+
+    test "metadata in a custom loss scaler does not control optimizer updates" do
+      model = Axon.input("input", shape: {nil, 2}) |> Axon.dense(1, kernel_initializer: :zeros)
+      batch = {Nx.tensor([[1.0, 2.0]]), Nx.tensor([[1.0]])}
+
+      for value <- [0, [1, 1]] do
+        scaler = {
+          fn -> %{gradients_finite?: Nx.tensor(value, type: :u8)} end,
+          fn loss, _ -> loss end,
+          fn grads, state -> {grads, state} end
+        }
+
+        {init, step} = Loop.train_step(model, :mean_squared_error, :sgd, loss_scale: scaler)
+        state = step.(batch, init.(batch, Axon.ModelState.empty()))
+        assert_all_close(state.model_state.data["dense_0"]["kernel"], Nx.tensor([[0.02], [0.04]]))
+        assert_equal(state.loss_scale_state.gradients_finite?, Nx.tensor(value, type: :u8))
+      end
+    end
+
+    test "a custom unscale can clean one gradient column without losing the other" do
+      model = Axon.input("x", shape: {nil, 2}) |> Axon.dense(2, kernel_initializer: :zeros)
+      input = Nx.tensor([[1.0, 2.0]])
+      {init, scale, _} = Axon.LossScale.dynamic(init_scale: 8)
+
+      clean = fn grads, state ->
+        cleaned =
+          Nx.Defn.Composite.traverse(grads, fn x ->
+            bad = Nx.logical_or(Nx.is_nan(x), Nx.is_infinity(x))
+            Nx.select(bad, 0.0, Nx.divide(x, state.loss_scale))
+          end)
+
+        {cleaned, %{state | counter: Nx.add(state.counter, 1)}}
+      end
+
+      for scale_fn <- [scale, fn x, s -> scale.(x, s) end], optimizer <- [:sgd, :adam] do
+        {start, step} =
+          Loop.train_step(model, :mean_squared_error, optimizer,
+            loss_scale: {init, scale_fn, clean}
+          )
+
+        batch = {input, Nx.tensor([[1.0, 0.0]])}
+        state = start.(batch, Axon.ModelState.empty())
+        expected = step.(batch, state)
+
+        for target <- [:nan, :infinity] do
+          result = step.({input, Nx.tensor([[1.0, target]])}, state)
+          assert_equal(result.model_state.data, expected.model_state.data)
+          assert_equal(result.optimizer_state, expected.optimizer_state)
+          assert_equal(result.loss_scale_state.counter, Nx.tensor(1))
+        end
+      end
+    end
+
+    test "dynamic loss scaling allows an optimizer to initialize momentum on a finite step" do
+      model = Axon.input("x", shape: {nil, 2}) |> Axon.dense(1, kernel_initializer: :zeros)
+      batch = {Nx.tensor([[1.0, 2.0]]), Nx.tensor([[1.0]])}
+
+      update = fn grads, state, _params ->
+        delta = Nx.Defn.Composite.traverse(grads, &Nx.multiply(&1, -0.01))
+
+        v =
+          case state do
+            %{v: v} -> Axon.Shared.deep_merge(v, delta, &Nx.add(Nx.multiply(&1, 0.9), &2))
+            %{} -> delta
+          end
+
+        {v, %{v: v}}
+      end
+
+      optimizer = {fn _ -> %{} end, update}
+      loop = Loop.trainer(model, :mean_squared_error, optimizer, loss_scale: :dynamic, log: 0)
+      first = Loop.run(loop, [batch], Axon.ModelState.empty()).step_state
+      assert_all_close(first.model_state.data["dense_0"]["kernel"], Nx.tensor([[0.02], [0.04]]))
+
+      assert_raise RuntimeError, ~r/stable.*init_fn/, fn ->
+        Loop.run(loop, [{elem(batch, 0), Nx.tensor([[:nan]])}], Axon.ModelState.empty())
+      end
+
+      second = Loop.run(loop, [batch, batch], Axon.ModelState.empty(), strict?: false).step_state
+
+      assert_all_close(
+        second.model_state.data["dense_0"]["kernel"],
+        Nx.tensor([[0.0556], [0.1112]])
+      )
+    end
+
+    test "dynamic loss scaling accepts literal and captured optimizer values" do
+      captured = Nx.tensor([7.0], backend: Nx.BinaryBackend)
+      check_optimizer_transition(fn -> %{} end, fn -> %{step: 1, buffer: captured} end)
+    end
+
+    test "an overflow cannot combine the next optimizer phase with the previous buffer" do
+      alias AxonTestUtil.PhasedOptimizer
+
+      check_optimizer_transition(
+        fn -> %PhasedOptimizer{phase: :warmup, buffer: Nx.tensor(0)} end,
+        fn -> %PhasedOptimizer{phase: :steady, buffer: Nx.tensor(1)} end
+      )
+    end
+
+    test "a finite update preserves changes to optimizer tensor types and axes" do
+      for {before, after_step} <- [
+            {fn -> Nx.tensor([0.0]) end, fn -> Nx.tensor([2.0], type: :bf16) end},
+            {fn -> Nx.tensor([16_777_217], type: :s64) end, fn -> Nx.tensor([9.0]) end},
+            {fn -> Nx.tensor([0], names: [:old]) end, fn -> Nx.tensor([9], names: [:new]) end},
+            {fn -> Nx.vectorize(Nx.tensor([1, 2]), :batch) end, fn -> Nx.tensor(9) end}
+          ] do
+        check_optimizer_transition(fn -> %{v: before.()} end, fn -> %{v: after_step.()} end)
+      end
+    end
+
+    defp check_optimizer_transition(before, after_step) do
+      model = Axon.input("x", shape: {nil, 1}) |> Axon.dense(1, kernel_initializer: :zeros)
+      input = Nx.tensor([[1.0]])
+      optimizer = {fn _ -> before.() end, fn g, _, _ -> {g, after_step.()} end}
+      {init, step} = Loop.train_step(model, :mean_squared_error, optimizer, loss_scale: :dynamic)
+      state = init.({input, input}, Axon.ModelState.empty())
+      actual = step.({input, input}, state).optimizer_state
+      expected = after_step.()
+      assert Nx.to_template(actual) === Nx.to_template(expected)
+      assert_equal(actual, expected)
+
+      assert_raise RuntimeError, ~r/stable.*init_fn/, fn ->
+        step.({input, Nx.tensor([[:nan]])}, state)
+      end
+    end
+
+    test "an overflow cannot pair different optimizer keys with the same number of tensors" do
+      model = Axon.input("x", shape: {nil, 1}) |> Axon.dense(1, kernel_initializer: :zeros)
+      input = Nx.tensor([[1.0]])
+
+      optimizer =
+        {fn _ -> %{before: Nx.tensor(0)} end, fn g, _, _ -> {g, %{new: Nx.tensor(9)}} end}
+
+      {init, step} = Loop.train_step(model, :mean_squared_error, optimizer, loss_scale: :dynamic)
+      state = init.({input, input}, Axon.ModelState.empty())
+      assert_equal(step.({input, input}, state).optimizer_state, %{new: Nx.tensor(9)})
+
+      assert_raise RuntimeError, ~r/initialize the full optimizer state/, fn ->
+        step.({input, Nx.tensor([[:nan]])}, state)
+      end
+    end
+
+    test "a dynamic loss scale checkpoint resumes with the same two state keys" do
+      model = Axon.input("input", shape: {nil, 1}) |> Axon.dense(1)
+      batch = {Nx.tensor([[1.0]]), Nx.tensor([[1.0]])}
+      loop = Loop.trainer(model, :mean_squared_error, :adam, loss_scale: :dynamic, log: 0)
+      state = Loop.run(loop, [batch], Axon.ModelState.empty())
+      old = update_in(state.step_state.loss_scale_state, &Map.take(&1, [:loss_scale, :counter]))
+      restored = old |> Loop.serialize_state() |> Loop.deserialize_state()
+      resumed = Loop.run(Loop.from_state(loop, restored), [batch, batch], Axon.ModelState.empty())
+
+      assert_equal(resumed.step_state.i, Nx.tensor(3))
+      assert map_size(resumed.step_state.loss_scale_state) == 2
+    end
+
+    @tag :exla_only
+    test "dynamic loss scaling supports donation across normal and overflow batches" do
+      model = Axon.input("input", shape: {nil, 1}) |> Axon.dense(1, kernel_initializer: :zeros)
+      input = Nx.tensor([[1.0]])
+      batch = {input, Nx.tensor([[1.0]])}
+      overflow = {input, Nx.tensor([[:nan]])}
+
+      for optimizer <- [:adam, :sgd] do
+        loop = Loop.trainer(model, :mean_squared_error, optimizer, loss_scale: :dynamic, log: 0)
+
+        run = fn data ->
+          Loop.run(loop, data, Axon.ModelState.empty(), donate_state?: true).step_state
+        end
+
+        normal = run.([batch, batch])
+        recovered = run.([batch, overflow, batch])
+        assert_equal(recovered.model_state.data, normal.model_state.data)
+        assert Nx.to_template(recovered.optimizer_state) == Nx.to_template(normal.optimizer_state)
+        assert_equal(recovered.optimizer_state, normal.optimizer_state)
+        assert_equal(recovered.loss_scale_state.loss_scale, Nx.tensor(16_384.0))
+      end
+    end
+
     test "train_step/3 updates stateful layers after single step" do
       val = Nx.broadcast(1, {1, 8})
 
