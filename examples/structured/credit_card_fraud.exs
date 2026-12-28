@@ -1,9 +1,9 @@
 Mix.install([
-  {:axon, "~> 0.5"},
-  {:polaris, "~> 0.1"},
-  {:exla, "~> 0.5"},
-  {:nx, "~> 0.5"},
-  {:explorer, "~> 0.6"}
+  {:axon, "~> 0.9"},
+  {:polaris, "~> 0.2"},
+  {:exla, "~> 1.0"},
+  {:nx, "~> 1.0"},
+  {:explorer, "~> 0.13"}
 ])
 
 defmodule CreditCardFraud do

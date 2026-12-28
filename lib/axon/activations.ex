@@ -172,14 +172,14 @@ defmodule Axon.Activations do
       iex> Axon.Activations.gelu(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [-0.0040496886, -0.04550028, -0.15865526, 0.0, 0.8413447, 1.9544997, 2.9959502]
+        [-0.0040496914, -0.045500267, -0.15865526, 0.0, 0.8413447, 1.9544997, 2.9959502]
       >
 
       iex> Axon.Activations.gelu(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.16, -0.0469, -0.00586],
+          [-0.158, -0.0454, -0.00424],
           [0.84, 1.95, 2.98]
         ]
       >
@@ -192,37 +192,44 @@ defmodule Axon.Activations do
   defblock GeLU, gelu(x) do
     sqrt2 = Nx.sqrt(Nx.tensor(2, type: Nx.type(x)))
 
+    # erfc avoids cancellation in 1 + erf(x / sqrt(2)) for negative inputs.
     x
     |> Nx.divide(sqrt2)
-    |> Nx.erf()
-    |> Nx.add(1)
-    |> Nx.multiply(x)
-    |> Nx.divide(2)
+    |> Nx.negate()
+    |> Nx.erfc()
+    |> Nx.multiply(Nx.divide(x, 2))
   end
 
   @doc ~S"""
   Hard sigmoid activation.
+
+  Computes `alpha * x + beta` and clips the result to `[0, 1]`.
+
+  ## Options
+
+    * `:alpha` - Slope before clipping. Defaults to `1 / 6`.
+    * `:beta` - Offset before clipping. Defaults to `0.5`.
 
   ## Examples
 
       iex> Axon.Activations.hard_sigmoid(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8]
+        [0.0, 0.16666666, 0.3333333, 0.5, 0.6666667, 0.8333334, 1.0]
       >
 
       iex> Axon.Activations.hard_sigmoid(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [0.0, 0.0, 0.0],
-          [0.398, 0.598, 0.797]
+          [0.334, 0.168, 0.00195],
+          [0.664, 0.832, 0.996]
         ]
       >
 
   """
   defblock hard_sigmoid(x, opts \\ []) do
-    opts = keyword!(opts, alpha: 0.2, beta: 0.2)
+    opts = keyword!(opts, alpha: 1 / 6, beta: 0.5)
 
     x
     |> Nx.multiply(opts[:alpha])
@@ -234,8 +241,11 @@ defmodule Axon.Activations do
   @doc ~S"""
   Hard sigmoid weighted linear unit activation.
 
+  Multiplies the input by `hard_sigmoid/2`, forwarding the `:alpha` and
+  `:beta` options. With the default options, this gives
+
   $$f(x_i) = \begin{cases} 0 & x_i \leq -3 \newline
-  x & x_i \geq 3 \newline
+  x_i & x_i \geq 3 \newline
   \frac{x_i^2}{6} + \frac{x_i}{2} & otherwise \end{cases}$$
 
   ## Examples
@@ -243,15 +253,15 @@ defmodule Axon.Activations do
       iex> Axon.Activations.hard_silu(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [-0.0, -0.0, -0.0, 0.0, 0.4, 1.2, 2.4]
+        [-0.0, -0.3333333, -0.3333333, 0.0, 0.6666667, 1.6666667, 3.0]
       >
 
       iex> Axon.Activations.hard_silu(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.0, -0.0, -0.0],
-          [0.398, 1.195, 2.39]
+          [-0.334, -0.336, -0.00586],
+          [0.664, 1.664, 2.98]
         ]
       >
 
@@ -865,5 +875,5 @@ defmodule Axon.Activations do
     Nx.Defn.Expr.metadata(output, %{logits: input})
   end
 
-  deftransformp wrap(axis), do: List.wrap(axis)
+  deftransformp(wrap(axis), do: List.wrap(axis))
 end
