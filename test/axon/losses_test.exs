@@ -29,6 +29,32 @@ defmodule Axon.LossesTest do
       )
     end
 
+    test "softmax predictions give the same loss inside jit and eager" do
+      y_true = Nx.tensor([[0, 1], [1, 0], [0, 1]])
+      logits = Nx.tensor([[1.0, 2.0], [0.3, -0.9], [2.0, 1.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.binary_cross_entropy(y_true, Axon.Activations.softmax(logits),
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(jitted, Nx.tensor(0.629935))
+    end
+
+    test "uses the cached logits of sigmoid inside jit" do
+      loss = fn y_true, logits ->
+        Axon.Losses.binary_cross_entropy(y_true, Axon.Activations.sigmoid(logits))
+      end
+
+      jitted = Nx.Defn.jit(loss).(Nx.tensor([[1]]), Nx.tensor([[-50.0]]))
+      assert_all_close(jitted, Nx.tensor([50.0]))
+    end
+
     test "raises on y_true shape not equal to y_pred" do
       y_true = Nx.iota({1})
       y_pred = Nx.iota({1, 1})
@@ -201,6 +227,23 @@ defmodule Axon.LossesTest do
 
       assert_all_close(eager, jitted)
       assert_all_close(eager, Nx.tensor(1.5547305))
+    end
+
+    test "sigmoid predictions give the same loss inside jit and eager" do
+      y_true = Nx.tensor([[0, 1], [1, 0], [0, 1]])
+      logits = Nx.tensor([[1.0, 2.0], [0.3, -0.9], [2.0, 1.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.categorical_cross_entropy(y_true, Axon.Activations.sigmoid(logits),
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(jitted, Nx.tensor(0.331517))
     end
   end
 

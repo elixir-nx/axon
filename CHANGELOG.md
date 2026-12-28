@@ -10,6 +10,7 @@
 
 * Layer state such as batch norm statistics is no longer lost when a node is reached again after a stateful branch, as in `Axon.residual/4`
 * Use the resolved layer names for seeded parameter initialization. Node enumeration order no longer changes the random keys assigned to layers in large models. Initial values can change when the previous node order did not match the layer names.
+* `binary_cross_entropy` on `softmax` predictions and `categorical_cross_entropy` on `sigmoid` predictions give the same loss inside and outside `defn`
 
 ## v0.9.0 (2026-09-21)
 

@@ -584,7 +584,7 @@ defmodule Axon.Activations do
   defn sigmoid(x) do
     # Logits metadata must wrap the block result (not sit inside it) so
     # losses can pattern-match `%{logits: _}` on the returned tensor.
-    cache_logits(x, sigmoid_block(x))
+    cache_logits(x, sigmoid_block(x), :sigmoid)
   end
 
   defblockp Sigmoid, sigmoid_block(x) do
@@ -703,7 +703,7 @@ defmodule Axon.Activations do
   defn softmax(x, opts \\ []) do
     # Logits metadata must wrap the block result (not sit inside it) so
     # losses can pattern-match `%{logits: _}` on the returned tensor.
-    cache_logits(x, softmax_block(x, opts))
+    cache_logits(x, softmax_block(x, opts), :softmax)
   end
 
   defblockp SoftMax, softmax_block(x, opts \\ []) do
@@ -871,8 +871,10 @@ defmodule Axon.Activations do
 
   ## Helpers
 
-  deftransformp cache_logits(input, output) do
-    Nx.Defn.Expr.metadata(output, %{logits: input})
+  # The activation is stored with the logits because a loss can only be
+  # computed from the logits of its own activation.
+  deftransformp cache_logits(input, output, activation) do
+    Nx.Defn.Expr.metadata(output, %{logits: input, activation: activation})
   end
 
   deftransformp(wrap(axis), do: List.wrap(axis))
