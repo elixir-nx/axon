@@ -585,30 +585,19 @@ defmodule Axon.Initializers do
   deftransformp compute_fans(shape) do
     rank = Nx.rank(shape)
 
-    {in_size, out_size} =
-      cond do
-        rank < 1 ->
-          {1, 1}
+    if rank < 2 do
+      {1, 1}
+    else
+      # The product of the dimensions before the last two. Dividing the size by the
+      # fans instead fails when a dimension is 0.
+      receptive_field_size =
+        shape |> put_elem(rank - 1, 1) |> put_elem(rank - 2, 1) |> Tuple.product()
 
-        rank == 1 ->
-          {1, 1}
+      fan_in = elem(shape, rank - 2) * receptive_field_size
+      fan_out = elem(shape, rank - 1) * receptive_field_size
 
-        rank == 2 ->
-          {elem(shape, 0), elem(shape, 1)}
-
-        true ->
-          {elem(shape, rank - 2), elem(shape, rank - 1)}
-      end
-
-    # The product of the dimensions before the last two. Dividing the size by the
-    # fans instead fails when a dimension is 0.
-    receptive_field_size =
-      shape |> put_elem(rank - 1, 1) |> put_elem(rank - 2, 1) |> Tuple.product()
-
-    fan_in = in_size * receptive_field_size
-    fan_out = out_size * receptive_field_size
-
-    {fan_in, fan_out}
+      {fan_in, fan_out}
+    end
   end
 
   deftransformp compute_denominator(fans, mode) do

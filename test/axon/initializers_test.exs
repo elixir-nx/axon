@@ -18,6 +18,17 @@ defmodule Axon.InitializersTest do
         assert Nx.shape(init_fn.(shape, :f32, Nx.Random.key(0))) == shape
       end
     end
+
+    test "uses fans of one for scalars and vectors" do
+      key = Nx.Random.key(0)
+      init_fn = Axon.Initializers.lecun_uniform()
+      limit = :math.sqrt(3)
+
+      for shape <- [{}, {0}, {4}] do
+        expected = Nx.Random.uniform(key, -limit, limit, shape: shape, type: :f32)
+        assert_all_close(init_fn.(shape, :f32, key), expected)
+      end
+    end
   end
 
   describe "lecun_uniform/1" do
