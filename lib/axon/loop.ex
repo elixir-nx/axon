@@ -215,6 +215,7 @@ defmodule Axon.Loop do
   alias Axon.Loop.State
 
   import Axon.Shared
+  import Nx.Defn, only: [defnp: 2]
 
   @file_version 1
 
@@ -311,6 +312,12 @@ defmodule Axon.Loop do
   the model through `model_parameters = Axon.Update.apply_updates(model_parameters, scaled_updates)`.
   See `Polaris.Updates` for more information on building optimizers.
 
+  With built-in dynamic loss scaling, non-finite gradients retain the previous
+  trainable parameters and optimizer state. The optimizer still computes a
+  candidate update. Initialize the full optimizer state in `init_fn` and keep
+  its structure, metadata, tensor types and axes stable. If the compiled step
+  cannot return the previous state on overflow, it raises a runtime error.
+
   ## Options
 
     * `:seed` - seed to use when constructing models. Seed controls random initialization
@@ -363,10 +370,7 @@ defmodule Axon.Loop do
 
     objective_fn = fn trainable_parameters, model_state, loss_scale_state, inp, tar ->
       # hack to use trainable parameters as grad
-      model_state =
-        update_in(model_state, [Access.key!(:data)], fn data ->
-          tree_merge(data, trainable_parameters, fn _, _, v -> v end)
-        end)
+      model_state = Axon.ModelState.update(model_state, trainable_parameters)
 
       model_out = forward_model_fn.(model_state, inp)
       unscaled_loss = loss_fn.(tar, model_out.prediction)
@@ -403,6 +407,14 @@ defmodule Axon.Loop do
 
         updated_parameters = Polaris.Updates.apply_updates(trainable_parameters, updates)
 
+        {updated_parameters, new_optimizer_state} =
+          maybe_skip_update(
+            gradients,
+            new_loss_scale_state,
+            {updated_parameters, new_optimizer_state},
+            {trainable_parameters, optimizer_state}
+          )
+
         %{prediction: preds, state: updated_state} = model_out
 
         new_loss =
@@ -434,25 +446,52 @@ defmodule Axon.Loop do
     }
   end
 
-  defp tree_merge(lhs, rhs, fun) do
-    Enum.reduce(lhs, %{}, fn {key, val_lhs}, acc ->
-      case Map.get(rhs, key) do
-        nil ->
-          Map.put(acc, key, val_lhs)
+  defp maybe_skip_update(
+         gradients,
+         %{
+           counter: %Nx.Tensor{
+             data: %Nx.Defn.Expr{
+               op: :metadata,
+               args: [_, %{axon_loss_scale: {gradients, finite?}}]
+             }
+           }
+         },
+         updated,
+         previous
+       ) do
+    # Optimizers can return numbers or tensors captured outside the trace.
+    updated = Nx.Defn.Composite.traverse(updated, &Nx.Defn.Expr.tensor/1)
 
-        %Nx.Tensor{} = val_rhs ->
-          new_val = fun.(key, val_lhs, val_rhs)
-          Map.put(acc, key, new_val)
+    if update_template(updated) === update_template(previous) do
+      deep_merge(updated, previous, &Nx.select(finite?, &1, &2))
+    else
+      require_finite_update(finite?, updated)
+    end
+  end
 
-        val_rhs when is_map(val_lhs) and is_map(val_rhs) ->
-          updated_val = tree_merge(val_lhs, val_rhs, fun)
-          Map.put(acc, key, updated_val)
+  defp maybe_skip_update(_gradients, _scale_state, updated, _previous), do: updated
 
-        val_rhs ->
-          new_val = fun.(key, val_lhs, val_rhs)
-          Map.put(acc, key, new_val)
-      end
-    end)
+  # Compare kept container metadata and all tensor axes and types. Donation
+  # only describes ownership of the input buffer, not the output value.
+  defp update_template(state) do
+    Nx.Defn.Composite.traverse(state, &%{Nx.to_template(&1) | donatable?: false})
+  end
+
+  # A compiled step has one fixed output structure. An optimizer may still
+  # create its state lazily on a finite first step.
+  defnp require_finite_update(finite?, updated) do
+    if finite? do
+      updated
+    else
+      # Match the output types without evaluating vectorized updates on the error path.
+      placeholders = deep_new(updated, fn t -> Nx.as_type(0, Nx.type(t)) end)
+
+      io_call(placeholders, fn _ ->
+        raise "cannot skip an overflowing update with a changing state. " <>
+                "Keep the structure, metadata, tensor types and axes stable " <>
+                "and initialize the full optimizer state in init_fn"
+      end)
+    end
   end
 
   defp raise_bad_training_inputs!(data, state) do
@@ -1040,8 +1079,11 @@ defmodule Axon.Loop do
     validation_loop = fn %State{metrics: metrics, step_state: step_state} = state ->
       %{model_state: model_state} = step_state
 
+      # The evaluator reuses the loop's metrics as they were declared, with
+      # their accumulators and transforms, rather than re-registering the raw
+      # metric functions with the defaults.
       %State{metrics: %{0 => validation_metrics}} =
-        Enum.reduce(metric_fns, evaluator, fn {k, {_, v}}, loop -> metric(loop, v, k) end)
+        %Loop{evaluator | metrics: metric_fns}
         |> run(validation_data, model_state)
 
       metrics =
