@@ -1,7 +1,7 @@
 Mix.install([
-  {:axon, "~> 0.5"},
-  {:exla, "~> 0.5"},
-  {:nx, "~> 0.5"},
+  {:axon, "~> 0.9"},
+  {:exla, "~> 1.0"},
+  {:nx, "~> 1.0"},
   {:scidata, "~> 0.1"}
 ])
 
@@ -51,14 +51,21 @@ defmodule MnistDenoising do
     |> Nx.from_binary(type)
     |> Nx.reshape({elem(shape, 0), @image_side_pixels, @image_side_pixels, @image_channels})
     |> Nx.divide(@channel_value_max)
-    |> Nx.to_batched_list(@batch_size)
+    |> Nx.to_batched(@batch_size)
+    |> Enum.to_list()
     # Test split
     |> Enum.split(1750)
   end
 
-  defnp add_noise(images) do
+  defp add_noise(images) do
+    add_noise(images, Nx.Random.key(System.unique_integer([:positive])))
+  end
+
+  defnp add_noise(images, key) do
+    {noise, _key} = Nx.Random.normal(key, shape: Nx.shape(images))
+
     @noise_factor
-    |> Nx.multiply(Nx.random_normal(images))
+    |> Nx.multiply(noise)
     |> Nx.add(images)
     |> Nx.clip(0.0, 1.0)
   end
