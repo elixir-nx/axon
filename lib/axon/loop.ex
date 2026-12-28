@@ -957,10 +957,8 @@ defmodule Axon.Loop do
         :ok
     end
 
-    metric_fn = build_metric_fn(metric, accumulate, transform_or_fields)
-    # The declared fields are kept so initialization can tell, without calling
-    # the metric or its transform, which inputs the step state doesn't have yet.
-    %Loop{loop | metrics: Map.put(metric_fns, name, {metric_fn, transform_or_fields})}
+    {metric_fn, infer_fn} = build_metric_fn(metric, accumulate, transform_or_fields)
+    %Loop{loop | metrics: Map.put(metric_fns, name, {metric_fn, infer_fn})}
   end
 
   @doc """
@@ -2246,37 +2244,18 @@ defmodule Axon.Loop do
   # first batch and no longer match the template the batch function was
   # compiled against. Tracing one accumulation from an f32 zero over the
   # initial step state gives the type without computing the metric.
-  #
-  # A field missing from the initial state can't be kept by a strict loop past
-  # its first batch, so a metric reading one keeps the f32 zero.
   defp init_metrics(metric_fns, _step_state, _jit_opts) when metric_fns == %{},
     do: %{}
 
   defp init_metrics(metric_fns, step_state, jit_opts) do
     infer = fn step_state ->
-      Map.new(metric_fns, fn {name, {metric_fn, transform_or_fields}} ->
-        zero = Nx.tensor(0.0)
-
-        if missing_metric_field?(name, transform_or_fields, step_state) do
-          {name, zero}
-        else
-          value = accumulate_metric(name, metric_fn, zero, step_state, step_state, 0)
-          {name, zeros_like(value)}
-        end
+      Map.new(metric_fns, fn {name, {_, infer_fn}} ->
+        value = accumulate_metric(name, infer_fn, Nx.tensor(0.0), step_state, step_state, 0)
+        {name, zeros_like(value)}
       end)
     end
 
     maybe_jit(infer, [step_state], true, jit_opts)
-  end
-
-  # Function transforms are opaque, so only declared fields are checked.
-  defp missing_metric_field?(_name, transform, _step_state) when is_function(transform),
-    do: false
-
-  # A metric named after a step state entry is read from it directly.
-  defp missing_metric_field?(name, fields, step_state) do
-    not Map.has_key?(step_state, String.to_atom(name)) and
-      Enum.any?(List.wrap(fields), &is_nil(step_state[&1]))
   end
 
   # Builds a loss function from an atom, function, or list of. Valid loss
@@ -2512,23 +2491,13 @@ defmodule Axon.Loop do
                   " applied to the step state"
       end
 
-    metric_fn =
+    apply_metric =
       case metric do
         metric when is_atom(metric) ->
-          fn output ->
-            output
-            |> transform_fn.()
-            |> then(&apply(Axon.Metrics, metric, &1))
-          end
+          &apply(Axon.Metrics, metric, &1)
 
         metric_fn when is_function(metric) ->
-          fn output ->
-            output
-            |> transform_fn.()
-            |> then(&apply(metric_fn, &1))
-
-            # |> List.wrap()
-          end
+          &apply(metric_fn, &1)
 
         invalid ->
           raise ArgumentError,
@@ -2538,21 +2507,39 @@ defmodule Axon.Loop do
                   " step state and returns a value"
       end
 
-    case accumulator do
-      acc_fun when acc_fun in [:running_average, :running_sum] ->
-        apply(Axon.Metrics, acc_fun, [metric_fn])
+    accumulate =
+      case accumulator do
+        acc_fun when acc_fun in [:running_average, :running_sum] ->
+          &apply(Axon.Metrics, acc_fun, [&1])
 
-      acc_fun when is_function(acc_fun, 3) ->
-        &acc_fun.(&1, apply(metric_fn, &2), &3)
+        acc_fun when is_function(acc_fun, 3) ->
+          fn metric_fn -> &acc_fun.(&1, apply(metric_fn, &2), &3) end
 
-      invalid ->
-        raise ArgumentError,
-              "Invalid accumulation function #{inspect(invalid)}, a valid" <>
-                " accumulation function is an atom which matches the name" <>
-                " of an accumulation function in Axon.Metrics, or an arity-3" <>
-                " function which takes current accumulator, observation, and" <>
-                " iteration and returns an updated accumulator"
+        invalid ->
+          raise ArgumentError,
+                "Invalid accumulation function #{inspect(invalid)}, a valid" <>
+                  " accumulation function is an atom which matches the name" <>
+                  " of an accumulation function in Axon.Metrics, or an arity-3" <>
+                  " function which takes current accumulator, observation, and" <>
+                  " iteration and returns an updated accumulator"
+      end
+
+    metric_fn = accumulate.(fn output -> output |> transform_fn.() |> apply_metric.() end)
+
+    # Used to infer the metric's type from the initial step state. A strict loop
+    # can't keep a field missing from that state past its first batch, so the
+    # accumulator is left as is instead of applying the metric to nil.
+    infer_fn = fn acc, [output], i ->
+      inputs = transform_fn.(output)
+
+      if is_nil(inputs) or (is_list(inputs) and Enum.any?(inputs, &is_nil/1)) do
+        acc
+      else
+        accumulate.(fn _ -> apply_metric.(inputs) end).(acc, [output], i)
+      end
     end
+
+    {metric_fn, infer_fn}
   end
 
   # Builds a filter function from an atom, keyword list, or function. A

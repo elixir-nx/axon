@@ -828,6 +828,12 @@ defmodule Axon.LoopTest do
           model
           |> Loop.trainer(:mean_squared_error, :adam)
           |> Loop.metric(:mean_absolute_error)
+          |> Loop.metric(
+            &Axon.Metrics.mean_absolute_error/2,
+            "transformed_error",
+            :running_average,
+            &[&1.y_true, &1.y_pred]
+          )
           |> Loop.run(data, Axon.ModelState.empty(), epochs: 2)
 
         assert %State{epoch: 2, metrics: metrics, step_state: step_state} = state
@@ -835,6 +841,7 @@ defmodule Axon.LoopTest do
         assert Nx.type(step_state.model_state.data["dense_0"]["kernel"]) == {:f, 64}
         assert Nx.type(metrics[1]["loss"]) == {:f, 64}
         assert Nx.type(metrics[1]["mean_absolute_error"]) == {:f, 64}
+        assert Nx.type(metrics[1]["transformed_error"]) == {:f, 64}
       end)
     end
 
@@ -876,13 +883,15 @@ defmodule Axon.LoopTest do
     test "runs a single strict batch with a metric on a field first set by the step" do
       step = fn x, state -> Map.put(state, :out, x) end
 
-      state =
-        step
-        |> Loop.loop(fn _, _ -> %{} end)
-        |> Loop.metric(&Nx.sum/1, "sum", :running_sum, [:out])
-        |> Loop.run([Nx.tensor([1.0, 2.0])])
+      for transform <- [[:out], fn state -> [state[:out]] end] do
+        state =
+          step
+          |> Loop.loop(fn _, _ -> %{} end)
+          |> Loop.metric(&Nx.sum/1, "sum", :running_sum, transform)
+          |> Loop.run([Nx.tensor([1.0, 2.0])])
 
-      assert_equal(state.metrics[0]["sum"], Nx.tensor(3.0))
+        assert_equal(state.metrics[0]["sum"], Nx.tensor(3.0))
+      end
     end
 
     test "returns initial state with epochs 0" do
