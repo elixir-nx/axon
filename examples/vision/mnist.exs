@@ -1,7 +1,8 @@
 Mix.install([
-  {:axon, path: "~/projects/axon"},
-  {:polaris, "~> 0.1"},
-  {:exla, ">= 0.0.0"},
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
+  {:polaris, "~> 0.2"},
+  {:exla, "~> 1.0"},
   {:scidata, "~> 0.1"}
 ])
 

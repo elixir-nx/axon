@@ -189,3 +189,8 @@ defmodule LazyOnly do
     end
   end
 end
+
+defmodule AxonTestUtil.PhasedOptimizer do
+  @derive {Nx.Container, containers: [:buffer], keep: [:phase]}
+  defstruct [:buffer, :phase]
+end

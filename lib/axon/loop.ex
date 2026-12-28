@@ -215,6 +215,7 @@ defmodule Axon.Loop do
   alias Axon.Loop.State
 
   import Axon.Shared
+  import Nx.Defn, only: [defnp: 2]
 
   @file_version 1
 
@@ -299,8 +300,10 @@ defmodule Axon.Loop do
 
   `loss` must be an atom which matches a function in `Axon.Losses`, a list
   of `{loss, weight}` tuples representing a basic weighted loss function
-  for multi-output models, or an arity-2 function representing a custom loss
-  function.
+  for multi-output models, an arity-2 function `loss(y_true, y_pred)`, or an
+  arity-3 function `loss(y_true, y_pred, x)` which also receives the batch
+  inputs, for a loss that needs something from the batch besides the targets,
+  such as a per-sample weight carried under its own input key.
 
   `optimizer` must be an atom matching the name of a valid optimizer in `Polaris.Optimizers`,
   or a `{init_fn, update_fn}` tuple where `init_fn` is an arity-1 function which
@@ -311,6 +314,19 @@ defmodule Axon.Loop do
   the model through `model_parameters = Axon.Update.apply_updates(model_parameters, scaled_updates)`.
   See `Polaris.Updates` for more information on building optimizers.
 
+  The step state is initialized in the types a step produces from it: the loss
+  accumulator takes the type of the loss, and optimizer state which an optimizer
+  initializes in f32 but updates in a wider type (for example Adam moments with
+  f64 parameters) starts in that wider type. This keeps the step state a fixed
+  point in shape and type, which `run/4` relies on when it compiles the step
+  function.
+
+  With built-in dynamic loss scaling, non-finite gradients retain the previous
+  trainable parameters and optimizer state. The optimizer still computes a
+  candidate update. Initialize the full optimizer state in `init_fn` and keep
+  its structure, metadata, tensor types and axes stable. If the compiled step
+  cannot return the previous state on overflow, it raises a runtime error.
+
   ## Options
 
     * `:seed` - seed to use when constructing models. Seed controls random initialization
@@ -320,15 +336,90 @@ defmodule Axon.Loop do
     * `:loss_scale` - type of loss-scaling to use, if any. Loss-scaling is necessary when
       doing mixed precision training for numerical stability. Defaults to `:identity` or
       no loss-scaling.
+
+    * `:validate_inputs` - forwarded to `Axon.build/2`. Set to `false` to treat
+      the shapes declared in `Axon.input/2` as hints. Defaults to `true`.
   """
   def train_step(model, loss, optimizer, opts \\ []) do
-    opts = Keyword.validate!(opts, [:seed, loss_scale: :identity])
+    opts = Keyword.validate!(opts, [:seed, :validate_inputs, loss_scale: :identity])
     loss_scale = opts[:loss_scale] || :identity
 
     {init_model_fn, forward_model_fn} = build_model_fns(model, :train, opts)
     loss_fn = build_loss_fn(loss)
     {init_optimizer_fn, update_optimizer_fn} = build_optimizer_fns(optimizer)
     {init_loss_scale, scale_loss, unscale_grads} = build_loss_scale_fns(loss_scale)
+
+    objective_fn = fn trainable_parameters, model_state, loss_scale_state, inp, tar ->
+      # hack to use trainable parameters as grad
+      model_state = Axon.ModelState.update(model_state, trainable_parameters)
+
+      model_out = forward_model_fn.(model_state, inp)
+      unscaled_loss = loss_fn.(tar, model_out.prediction, inp)
+      check_loss_output!(unscaled_loss)
+      scaled_loss = scale_loss.(unscaled_loss, loss_scale_state)
+
+      {model_out, scaled_loss, unscaled_loss}
+    end
+
+    # `select_update` is applied only by the step itself. Type inference needs
+    # just the candidate update, and tracing the overflow selection inside
+    # init is very slow.
+    step_body = fn {inp, tar}, state, select_update ->
+      %{
+        i: i,
+        loss_scale_state: loss_scale_state,
+        model_state: model_state,
+        optimizer_state: optimizer_state,
+        loss: loss
+      } = state
+
+      trainable_parameters = Axon.ModelState.trainable_parameters(model_state)
+
+      {{model_out, _batch_scaled_loss, batch_loss}, gradients} =
+        Nx.Defn.value_and_grad(
+          trainable_parameters,
+          &objective_fn.(&1, model_state, loss_scale_state, inp, tar),
+          fn x -> elem(x, 1) end
+        )
+
+      {gradients, new_loss_scale_state} =
+        unscale_grads.(gradients, loss_scale_state)
+
+      {updates, new_optimizer_state} =
+        update_optimizer_fn.(gradients, optimizer_state, trainable_parameters)
+
+      updated_parameters = Polaris.Updates.apply_updates(trainable_parameters, updates)
+
+      {updated_parameters, new_optimizer_state} =
+        select_update.(
+          gradients,
+          new_loss_scale_state,
+          {updated_parameters, new_optimizer_state},
+          {trainable_parameters, optimizer_state}
+        )
+
+      %{prediction: preds, state: updated_state} = model_out
+
+      new_loss =
+        loss
+        |> Nx.multiply(i)
+        |> Nx.add(batch_loss)
+        |> Nx.divide(Nx.add(i, 1))
+
+      new_model_state = Axon.ModelState.update(model_state, updated_parameters, updated_state)
+
+      %{
+        state
+        | i: Nx.add(i, 1),
+          x: inp,
+          y_true: tar,
+          y_pred: preds,
+          loss: new_loss,
+          model_state: new_model_state,
+          optimizer_state: new_optimizer_state,
+          loss_scale_state: new_loss_scale_state
+      }
+    end
 
     init_fn = fn
       {inp, tar}, %{} = init_model_state ->
@@ -344,8 +435,9 @@ defmodule Axon.Loop do
         # is never referenced by the returned state and never lowered.
         %{prediction: output} = forward_model_fn.(model_state, inp)
 
-        %{
+        state = %{
           i: Nx.tensor(0),
+          x: zeros_like(inp),
           y_true: zeros_like(tar),
           y_pred: zeros_like(output),
           loss: Nx.tensor(0.0),
@@ -354,72 +446,25 @@ defmodule Axon.Loop do
           loss_scale_state: loss_scale_state
         }
 
+        # The loop compiles the step against this state as a template, so the
+        # step must return it with the same shapes and types. Nothing here can
+        # know those types up front: the loss takes the type of the model
+        # output and targets, and optimizers initialize their state in f32
+        # whatever the parameter type (Polaris does), which then promotes on
+        # the first update with f64 gradients. Tracing one step reads the
+        # types the step actually produces; like the forward pass above, the
+        # traced step is never referenced by the returned state and never
+        # lowered.
+        candidate = fn _, _, updated, _ -> updated end
+        widen_like(state, step_body.({inp, tar}, state, candidate))
+
       data, state ->
         raise_bad_training_inputs!(data, state)
     end
 
-    objective_fn = fn trainable_parameters, model_state, loss_scale_state, inp, tar ->
-      # hack to use trainable parameters as grad
-      model_state =
-        update_in(model_state, [Access.key!(:data)], fn data ->
-          tree_merge(data, trainable_parameters, fn _, _, v -> v end)
-        end)
-
-      model_out = forward_model_fn.(model_state, inp)
-      unscaled_loss = loss_fn.(tar, model_out.prediction)
-      check_loss_output!(unscaled_loss)
-      scaled_loss = scale_loss.(unscaled_loss, loss_scale_state)
-
-      {model_out, scaled_loss, unscaled_loss}
-    end
-
     step_fn = fn
       {inp, tar}, %{} = state ->
-        %{
-          i: i,
-          loss_scale_state: loss_scale_state,
-          model_state: model_state,
-          optimizer_state: optimizer_state,
-          loss: loss
-        } = state
-
-        trainable_parameters = Axon.ModelState.trainable_parameters(model_state)
-
-        {{model_out, _batch_scaled_loss, batch_loss}, gradients} =
-          Nx.Defn.value_and_grad(
-            trainable_parameters,
-            &objective_fn.(&1, model_state, loss_scale_state, inp, tar),
-            fn x -> elem(x, 1) end
-          )
-
-        {gradients, new_loss_scale_state} =
-          unscale_grads.(gradients, loss_scale_state)
-
-        {updates, new_optimizer_state} =
-          update_optimizer_fn.(gradients, optimizer_state, trainable_parameters)
-
-        updated_parameters = Polaris.Updates.apply_updates(trainable_parameters, updates)
-
-        %{prediction: preds, state: updated_state} = model_out
-
-        new_loss =
-          loss
-          |> Nx.multiply(i)
-          |> Nx.add(batch_loss)
-          |> Nx.divide(Nx.add(i, 1))
-
-        new_model_state = Axon.ModelState.update(model_state, updated_parameters, updated_state)
-
-        %{
-          state
-          | i: Nx.add(i, 1),
-            y_true: tar,
-            y_pred: preds,
-            loss: new_loss,
-            model_state: new_model_state,
-            optimizer_state: new_optimizer_state,
-            loss_scale_state: new_loss_scale_state
-        }
+        step_body.({inp, tar}, state, &maybe_skip_update/4)
 
       data, state ->
         raise_bad_training_inputs!(data, state)
@@ -431,25 +476,88 @@ defmodule Axon.Loop do
     }
   end
 
-  defp tree_merge(lhs, rhs, fun) do
-    Enum.reduce(lhs, %{}, fn {key, val_lhs}, acc ->
-      case Map.get(rhs, key) do
-        nil ->
-          Map.put(acc, key, val_lhs)
+  # Initialization only takes wider float types from the traced step. Any other
+  # change a custom optimizer makes, such as creating its state on the first
+  # step or narrowing a type, keeps the initial value, so manual and
+  # `strict?: false` loops still work and dynamic loss scaling still sees the
+  # state as changing.
+  defp widen_like(state, next) do
+    Map.new(state, fn {key, value} -> {key, widen_entry(value, Map.fetch!(next, key))} end)
+  end
 
-        %Nx.Tensor{} = val_rhs ->
-          new_val = fun.(key, val_lhs, val_rhs)
-          Map.put(acc, key, new_val)
+  defp widen_entry(value, next) do
+    if structure(value) == structure(next) do
+      leaves = Nx.Defn.Composite.flatten_list([next])
 
-        val_rhs when is_map(val_lhs) and is_map(val_rhs) ->
-          updated_val = tree_merge(val_lhs, val_rhs, fun)
-          Map.put(acc, key, updated_val)
+      {value, []} =
+        Nx.Defn.Composite.traverse(value, leaves, fn tensor, [leaf | rest] ->
+          {widen(tensor, Nx.type(leaf)), rest}
+        end)
 
-        val_rhs ->
-          new_val = fun.(key, val_lhs, val_rhs)
-          Map.put(acc, key, new_val)
-      end
-    end)
+      value
+    else
+      value
+    end
+  end
+
+  defp structure(container), do: Nx.Defn.Composite.traverse(container, fn _ -> 0 end)
+
+  defp widen(tensor, type) do
+    case Nx.type(tensor) do
+      {kind, _} = current when kind in [:f, :bf, :c] ->
+        if Nx.Type.merge(current, type) == type, do: Nx.as_type(tensor, type), else: tensor
+
+      _ ->
+        tensor
+    end
+  end
+
+  defp maybe_skip_update(
+         gradients,
+         %{
+           counter: %Nx.Tensor{
+             data: %Nx.Defn.Expr{
+               op: :metadata,
+               args: [_, %{axon_loss_scale: {gradients, finite?}}]
+             }
+           }
+         },
+         updated,
+         previous
+       ) do
+    # Optimizers can return numbers or tensors captured outside the trace.
+    updated = Nx.Defn.Composite.traverse(updated, &Nx.Defn.Expr.tensor/1)
+
+    if update_template(updated) === update_template(previous) do
+      deep_merge(updated, previous, &Nx.select(finite?, &1, &2))
+    else
+      require_finite_update(finite?, updated)
+    end
+  end
+
+  defp maybe_skip_update(_gradients, _scale_state, updated, _previous), do: updated
+
+  # Compare kept container metadata and all tensor axes and types. Donation
+  # only describes ownership of the input buffer, not the output value.
+  defp update_template(state) do
+    Nx.Defn.Composite.traverse(state, &%{Nx.to_template(&1) | donatable?: false})
+  end
+
+  # A compiled step has one fixed output structure. An optimizer may still
+  # create its state lazily on a finite first step.
+  defnp require_finite_update(finite?, updated) do
+    if finite? do
+      updated
+    else
+      # Match the output types without evaluating vectorized updates on the error path.
+      placeholders = deep_new(updated, fn t -> Nx.as_type(0, Nx.type(t)) end)
+
+      io_call(placeholders, fn _ ->
+        raise "cannot skip an overflowing update with a changing state. " <>
+                "Keep the structure, metadata, tensor types and axes stable " <>
+                "and initialize the full optimizer state in init_fn"
+      end)
+    end
   end
 
   defp raise_bad_training_inputs!(data, state) do
@@ -485,6 +593,7 @@ defmodule Axon.Loop do
 
         %{
           model_state: state,
+          x: zeros_like(inp),
           y_true: zeros_like(tar),
           y_pred: zeros_like(output)
         }
@@ -497,6 +606,7 @@ defmodule Axon.Loop do
       {inp, tar}, %{model_state: model_state} ->
         %{
           model_state: model_state,
+          x: inp,
           y_true: tar,
           y_pred: forward_model_fn.(model_state, inp)
         }
@@ -574,9 +684,12 @@ defmodule Axon.Loop do
 
   `loss` must be an atom which matches a function in `Axon.Losses`, a list
   of `{loss, weight}` tuples representing a basic weighted loss function
-  for multi-output models, or an arity-2 function representing a custom loss
-  function. Built-in losses expect the targets to have exactly the same shape
-  as the model prediction, and every loss function must return a scalar; the
+  for multi-output models, an arity-2 function `loss(y_true, y_pred)`, or an
+  arity-3 function `loss(y_true, y_pred, x)` which also receives the batch
+  inputs, for a loss that needs something from the batch besides the targets,
+  such as a per-sample weight carried under its own input key. Built-in
+  losses expect the targets to have exactly the same shape as the model
+  prediction, and every loss function must return a scalar; the
   training step raises with the offending shapes otherwise. To train
   `:categorical_cross_entropy` on integer class labels, one-hot encode the
   targets or pass
@@ -594,6 +707,7 @@ defmodule Axon.Loop do
   fields for `step_state`:
 
       %{
+        x: tensor() | container(tensor()), # Batch inputs for use in metrics
         y_pred: tensor() | container(tensor()), # Model predictions for use in metrics
         y_true: tensor() | container(tensor()), # True labels for use in metrics
         loss: tensor(), # Running average of loss over epoch
@@ -660,13 +774,16 @@ defmodule Axon.Loop do
     * `:loss_scale` - type of loss-scaling to use, if any. Loss-scaling is necessary when
       doing mixed precision training for numerical stability. Defaults to `:identity` or
       no loss-scaling.
+
+    * `:validate_inputs` - forwarded to `Axon.build/2`. Set to `false` to treat
+      the shapes declared in `Axon.input/2` as hints. Defaults to `true`.
   """
   def trainer(model, loss, optimizer, opts \\ []) do
-    opts = Keyword.validate!(opts, [:seed, :loss_scale, log: 50])
+    opts = Keyword.validate!(opts, [:seed, :loss_scale, :validate_inputs, log: 50])
 
     # Build loss now so we can use it as a metric
     loss_fn = build_loss_fn(loss)
-    step_opts = Keyword.take(opts, [:loss_scale, :seed])
+    step_opts = Keyword.take(opts, [:loss_scale, :seed, :validate_inputs])
     {init_fn, step_fn} = train_step(model, loss_fn, optimizer, step_opts)
 
     log_interval = opts[:log] || 50
@@ -674,7 +791,7 @@ defmodule Axon.Loop do
     loop =
       step_fn
       |> loop(init_fn)
-      |> metric(loss_fn, "loss")
+      |> metric(loss_fn, "loss", :running_average, [:y_true, :y_pred, :x])
 
     if log_interval > 0 do
       loop
@@ -738,6 +855,7 @@ defmodule Axon.Loop do
   The evaluator returns a step state of the form:
 
       %{
+        x: inputs,
         y_true: labels,
         y_pred: predictions
       }
@@ -816,7 +934,9 @@ defmodule Axon.Loop do
       |> Axon.Loop.metric(:true_negatives, "tn", :running_sum)
 
   Accumulation function can be one of the accumulation combinators in Axon.Metrics
-  or an arity-3 function of the form: `accumulate(acc, obs, i) :: new_acc`.
+  or an arity-3 function of the form: `accumulate(acc, obs, i) :: new_acc`. The
+  accumulator starts from zero. In a JIT-compiled strict loop the zero has the
+  type of the accumulated value, so a metric over f64 tensors accumulates in f64.
   """
   def metric(
         %Loop{metrics: metric_fns} = loop,
@@ -1034,8 +1154,11 @@ defmodule Axon.Loop do
     validation_loop = fn %State{metrics: metrics, step_state: step_state} = state ->
       %{model_state: model_state} = step_state
 
+      # The evaluator reuses the loop's metrics as they were declared, with
+      # their accumulators and transforms, rather than re-registering the raw
+      # metric functions with the defaults.
       %State{metrics: %{0 => validation_metrics}} =
-        Enum.reduce(metric_fns, evaluator, fn {k, {_, v}}, loop -> metric(loop, v, k) end)
+        %Loop{evaluator | metrics: metric_fns}
         |> run(validation_data, model_state)
 
       metrics =
@@ -1695,8 +1818,8 @@ defmodule Axon.Loop do
       Logger.debug("Axon.Loop finished initializing loop state in #{us_to_ms(time)}ms")
     end
 
-    # TODO: Can we infer here?
     zero_metrics = Map.new(metric_fns, fn {k, _} -> {k, Nx.tensor(0, type: :f32)} end)
+
     final_metrics_map = loop_state.metrics
     loop_state = %{loop_state | metrics: zero_metrics}
 
@@ -1766,7 +1889,7 @@ defmodule Axon.Loop do
                             %State{
                               state
                               | epoch: epoch + 1,
-                                metrics: zero_metrics,
+                                metrics: typed_zeros(batch_fn, zero_metrics),
                                 iteration: 0,
                                 max_iteration: state.max_iteration
                             }}}
@@ -1807,8 +1930,20 @@ defmodule Axon.Loop do
          jit_opts
        ) do
     case attached_state do
-      %State{} = state ->
-        %{state | max_epoch: max_epochs + state.epoch}
+      %State{step_state: step_state} = state ->
+        # Older supervised checkpoints lack :x. Restore it before strict compilation
+        # so the second batch has the same state structure as the first.
+        step_state =
+          case {step_state, sample_data} do
+            {%{model_state: _, y_true: _, y_pred: _}, {inputs, _}}
+            when not is_map_key(step_state, :x) ->
+              Map.put(step_state, :x, zeros_like(inputs))
+
+            _ ->
+              step_state
+          end
+
+        %{state | max_epoch: max_epochs + state.epoch, step_state: step_state}
 
       nil ->
         step_state = maybe_jit(init_fn, [sample_data, init_state], jit_compile?, jit_opts)
@@ -1858,26 +1993,35 @@ defmodule Axon.Loop do
           # arguments to agree on what is donated.
           step_state = maybe_donate_step_state(step_state, donate_state?)
 
-          {batch_fn, batch_template} =
+          {batch_fn, batch_template, zeros, metrics} =
             case batch_fn do
               {:non_compiled, batch_fn, jit_compile?, strict?, jit_opts} ->
                 cond do
                   jit_compile? and strict? ->
+                    zeros =
+                      infer_metrics(batch_fn, data, iters, state.step_state, metrics, jit_opts)
+
+                    # Keeps a value an event handler may have set already.
+                    metrics =
+                      Map.new(zeros, fn {k, zero} ->
+                        {k, zero |> Nx.add(metrics[k]) |> Nx.as_type(Nx.type(zero))}
+                      end)
+
                     compiled =
                       Nx.Defn.compile(batch_fn, [data, iters, step_state, metrics], jit_opts)
 
-                    {compiled, Nx.to_template(data)}
+                    {compiled, Nx.to_template(data), zeros, metrics}
 
                   jit_compile? ->
-                    {Nx.Defn.jit(batch_fn, jit_opts), nil}
+                    {Nx.Defn.jit(batch_fn, jit_opts), nil, nil, metrics}
 
                   true ->
-                    {batch_fn, nil}
+                    {batch_fn, nil, nil, metrics}
                 end
 
-              {:compiled, batch_fn, batch_template} ->
+              {:compiled, batch_fn, batch_template, zeros} ->
                 check_batch_compatible!(batch_template, data, epoch, iters)
-                {batch_fn, batch_template}
+                {batch_fn, batch_template, zeros, metrics}
             end
 
           if debug? do
@@ -1891,7 +2035,7 @@ defmodule Axon.Loop do
             Logger.debug("Axon.Loop finished batch step execution in #{us_to_ms(time)}ms")
           end
 
-          batch_fn = {:compiled, batch_fn, batch_template}
+          batch_fn = {:compiled, batch_fn, batch_template, zeros}
           state = %{state | step_state: new_step_state, metrics: new_metrics}
 
           case fire_event(:iteration_completed, handler_fns, state, debug?) do
@@ -2100,18 +2244,10 @@ defmodule Axon.Loop do
       new_metrics =
         metrics
         |> Enum.zip_with(metric_fns, fn {k, avg}, {k, {v, _}} ->
-          # In some instances the metric is actually present in the
-          # step state e.g. in a supervised training loop when we
-          # are computing loss but it's already computed as a part
-          # of the step state, so we need to check here
-          metric = String.to_atom(k)
-
-          case pstate do
-            %{^metric => value} ->
-              {k, value}
-
-            %{} ->
-              {k, v.(avg, List.wrap(new_step_state), iter)}
+          # Supervised training already computed the running loss for this batch.
+          case new_step_state do
+            %{loss: loss} when k == "loss" -> {k, loss}
+            _ -> {k, v.(avg, List.wrap(new_step_state), iter)}
           end
         end)
         |> Map.new()
@@ -2120,26 +2256,54 @@ defmodule Axon.Loop do
     end
   end
 
+  # The metrics passed to a strict batch function must already have the types
+  # it returns, or they stop matching the compiled template on the second
+  # batch. Metrics may read anything the step returns, including fields it
+  # creates, so the types come from tracing the batch function itself. Only
+  # zeros are returned, so neither the step nor the metrics are computed.
+  defp infer_metrics(_batch_fn, _data, _iter, _step_state, metrics, _jit_opts)
+       when metrics == %{},
+       do: metrics
+
+  defp infer_metrics(batch_fn, data, iter, step_state, metrics, jit_opts) do
+    infer = fn data, iter, step_state, metrics ->
+      {_, new_metrics} = batch_fn.(data, iter, step_state, metrics)
+      zeros_like(new_metrics)
+    end
+
+    maybe_jit(infer, [data, iter, step_state, metrics], true, jit_opts)
+  end
+
+  # Without inferred types, epochs start from the default zeros.
+  defp typed_zeros({:compiled, _, _, %{} = zeros}, _default), do: zeros
+  defp typed_zeros(_batch_fn, default), do: default
+
   # Builds a loss function from an atom, function, or list of. Valid loss
   # functions must be one of an atom matching the name of a function in
-  # Axon.Losses, an arity-2 function of the form loss(y_true, y_pred),
-  # or a list of 2-tuples of {loss, weight} for constructing a simple
-  # joint, multi-objective loss function.
+  # Axon.Losses, an arity-2 function of the form loss(y_true, y_pred), an
+  # arity-3 function loss(y_true, y_pred, x) which also gets the batch
+  # inputs, or a list of 2-tuples of {loss, weight} for constructing a simple
+  # joint, multi-objective loss function. The built function always takes
+  # the inputs as its third argument.
   # TODO(seanmor5): Configurable per-batch reductions
   # TODO(seanmor5): Configurable multi-objective reductions
-  defp build_loss_fn(loss) do
+  @doc false
+  def build_loss_fn(loss) do
     case loss do
       loss_name when is_atom(loss_name) and loss_name in @valid_axon_losses ->
-        fn y_true, y_pred ->
+        fn y_true, y_pred, _x ->
           check_loss_shapes!(loss_name, y_true, y_pred)
           apply(Axon.Losses, loss_name, [y_true, y_pred, [reduction: :mean]])
         end
 
       loss_fn when is_function(loss, 2) ->
+        fn y_true, y_pred, _x -> loss_fn.(y_true, y_pred) end
+
+      loss_fn when is_function(loss, 3) ->
         loss_fn
 
       [{_, _} | _] = losses ->
-        fn y_true, y_pred ->
+        fn y_true, y_pred, x ->
           check_multi_output_shapes!(length(losses), y_true, y_pred)
 
           {_, loss} =
@@ -2151,7 +2315,7 @@ defmodule Axon.Loop do
 
               new_acc_loss =
                 y_true_i
-                |> loss_fn.(y_pred_i)
+                |> loss_fn.(y_pred_i, x)
                 |> Nx.multiply(weight)
                 |> Nx.add(acc_loss)
 
@@ -2165,8 +2329,10 @@ defmodule Axon.Loop do
         raise ArgumentError,
               "Invalid loss function #{inspect(invalid)}, a valid loss" <>
                 " function is an atom which matches a function in Axon.Losses," <>
-                " an arity-2 function of the form loss(y_true, y_pred), or a list" <>
-                " of 2-tuples of {loss, weight} for multi-objective models"
+                " an arity-2 function of the form loss(y_true, y_pred), an arity-3" <>
+                " function of the form loss(y_true, y_pred, x) which also receives the" <>
+                " batch inputs, or a list of 2-tuples of {loss, weight} for" <>
+                " multi-objective models"
     end
   end
 
