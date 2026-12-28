@@ -238,10 +238,7 @@ defmodule Axon.LearningRateFinder do
 
   defp empty_record, do: %{losses: [], learning_rates: [], average: 0.0, best: nil}
 
-  @doc """
-  Computes the gradient of at least two evenly spaced values using central
-  differences in the interior and one-sided differences at the endpoints.
-  """
+  @doc false
   @spec gradient([number()]) :: [number()]
   def gradient([first, second | rest]) do
     [second - first | gradient(first, second, rest)]
