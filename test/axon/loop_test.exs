@@ -894,6 +894,57 @@ defmodule Axon.LoopTest do
       end
     end
 
+    test "runs a single strict batch with any transform reading a field the step creates" do
+      step = fn x, state -> Map.put(state, :out, x) end
+
+      transforms = [
+        fn state -> [state.out] end,
+        fn state -> [Map.fetch!(state, :out)] end,
+        fn %{out: out} -> [out] end,
+        fn state -> [Nx.multiply(state[:out], 1)] end
+      ]
+
+      for transform <- transforms, init <- [%{}, %{seen: 0}] do
+        state =
+          step
+          |> Loop.loop(fn _, _ -> init end)
+          |> Loop.metric(&Nx.sum/1, "sum", :running_sum, transform)
+          |> Loop.run([Nx.tensor([1.0, 2.0], type: :f64)])
+
+        assert_equal(state.metrics[0]["sum"], Nx.tensor(3.0, type: :f64))
+        assert Nx.type(state.metrics[0]["sum"]) == {:f, 64}
+      end
+    end
+
+    test "keeps metric types across strict epochs when a handler adds a field the step reads" do
+      step = fn x, state -> %{state | total: Nx.add(state.total, Nx.multiply(x, state.scale))} end
+
+      add_scale = fn state ->
+        {:continue, put_in(state.step_state[:scale], Nx.tensor(1.0, type: :f64))}
+      end
+
+      state =
+        step
+        |> Loop.loop(fn _, _ -> %{total: Nx.tensor(0.0, type: :f64)} end)
+        |> Loop.metric(&Nx.sum/1, "sum", :running_sum, fn state -> [state.total] end)
+        |> Loop.handle_event(:started, add_scale)
+        |> Loop.run([Nx.tensor(1.0), Nx.tensor(1.0)], %{}, epochs: 2)
+
+      assert_equal(state.metrics[1]["sum"], Nx.tensor(7.0, type: :f64))
+      assert Nx.type(state.metrics[1]["sum"]) == {:f, 64}
+    end
+
+    test "raises the transform's own error in a strict loop" do
+      step = fn x, state -> Map.put(state, :out, x) end
+
+      loop =
+        step
+        |> Loop.loop(fn _, _ -> %{} end)
+        |> Loop.metric(&Nx.sum/1, "sum", :running_sum, fn state -> [state.nope] end)
+
+      assert_raise KeyError, ~r/key :nope not found/, fn -> Loop.run(loop, [Nx.tensor(1.0)]) end
+    end
+
     test "returns initial state with epochs 0" do
       step_fn = fn _, _ -> 1 end
 

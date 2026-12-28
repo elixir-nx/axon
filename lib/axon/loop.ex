@@ -957,8 +957,10 @@ defmodule Axon.Loop do
         :ok
     end
 
-    {metric_fn, infer_fn} = build_metric_fn(metric, accumulate, transform_or_fields)
-    %Loop{loop | metrics: Map.put(metric_fns, name, {metric_fn, infer_fn})}
+    metric_fn = build_metric_fn(metric, accumulate, transform_or_fields)
+    # For internal use we keep the raw metric as well as the compiled metric
+    # function
+    %Loop{loop | metrics: Map.put(metric_fns, name, {metric_fn, metric})}
   end
 
   @doc """
@@ -1805,14 +1807,7 @@ defmodule Axon.Loop do
       Logger.debug("Axon.Loop finished initializing loop state in #{us_to_ms(time)}ms")
     end
 
-    # Only the compiled batch function needs metric types up front. Otherwise a
-    # metric may read fields the step has yet to create, so it isn't evaluated.
-    zero_metrics =
-      if jit_compile? and strict? do
-        init_metrics(metric_fns, loop_state.step_state, jit_opts)
-      else
-        Map.new(metric_fns, fn {k, _} -> {k, Nx.tensor(0, type: :f32)} end)
-      end
+    zero_metrics = Map.new(metric_fns, fn {k, _} -> {k, Nx.tensor(0, type: :f32)} end)
 
     final_metrics_map = loop_state.metrics
     loop_state = %{loop_state | metrics: zero_metrics}
@@ -1883,7 +1878,7 @@ defmodule Axon.Loop do
                             %State{
                               state
                               | epoch: epoch + 1,
-                                metrics: zero_metrics,
+                                metrics: typed_zeros(batch_fn, zero_metrics),
                                 iteration: 0,
                                 max_iteration: state.max_iteration
                             }}}
@@ -1975,26 +1970,35 @@ defmodule Axon.Loop do
           # arguments to agree on what is donated.
           step_state = maybe_donate_step_state(step_state, donate_state?)
 
-          {batch_fn, batch_template} =
+          {batch_fn, batch_template, zeros, metrics} =
             case batch_fn do
               {:non_compiled, batch_fn, jit_compile?, strict?, jit_opts} ->
                 cond do
                   jit_compile? and strict? ->
+                    zeros =
+                      infer_metrics(batch_fn, data, iters, state.step_state, metrics, jit_opts)
+
+                    # Keeps a value an event handler may have set already.
+                    metrics =
+                      Map.new(zeros, fn {k, zero} ->
+                        {k, zero |> Nx.add(metrics[k]) |> Nx.as_type(Nx.type(zero))}
+                      end)
+
                     compiled =
                       Nx.Defn.compile(batch_fn, [data, iters, step_state, metrics], jit_opts)
 
-                    {compiled, Nx.to_template(data)}
+                    {compiled, Nx.to_template(data), zeros, metrics}
 
                   jit_compile? ->
-                    {Nx.Defn.jit(batch_fn, jit_opts), nil}
+                    {Nx.Defn.jit(batch_fn, jit_opts), nil, nil, metrics}
 
                   true ->
-                    {batch_fn, nil}
+                    {batch_fn, nil, nil, metrics}
                 end
 
-              {:compiled, batch_fn, batch_template} ->
+              {:compiled, batch_fn, batch_template, zeros} ->
                 check_batch_compatible!(batch_template, data, epoch, iters)
-                {batch_fn, batch_template}
+                {batch_fn, batch_template, zeros, metrics}
             end
 
           if debug? do
@@ -2008,7 +2012,7 @@ defmodule Axon.Loop do
             Logger.debug("Axon.Loop finished batch step execution in #{us_to_ms(time)}ms")
           end
 
-          batch_fn = {:compiled, batch_fn, batch_template}
+          batch_fn = {:compiled, batch_fn, batch_template, zeros}
           state = %{state | step_state: new_step_state, metrics: new_metrics}
 
           case fire_event(:iteration_completed, handler_fns, state, debug?) do
@@ -2216,8 +2220,20 @@ defmodule Axon.Loop do
 
       new_metrics =
         metrics
-        |> Enum.zip_with(metric_fns, fn {k, acc}, {k, {v, _}} ->
-          {k, accumulate_metric(k, v, acc, pstate, new_step_state, iter)}
+        |> Enum.zip_with(metric_fns, fn {k, avg}, {k, {v, _}} ->
+          # In some instances the metric is actually present in the
+          # step state e.g. in a supervised training loop when we
+          # are computing loss but it's already computed as a part
+          # of the step state, so we need to check here
+          metric = String.to_atom(k)
+
+          case pstate do
+            %{^metric => value} ->
+              {k, value}
+
+            %{} ->
+              {k, v.(avg, List.wrap(new_step_state), iter)}
+          end
         end)
         |> Map.new()
 
@@ -2225,38 +2241,27 @@ defmodule Axon.Loop do
     end
   end
 
-  # In some instances the metric is actually present in the step state,
-  # e.g. the loss in a supervised training loop, so it is read from there
-  # instead of being accumulated.
-  defp accumulate_metric(name, metric_fn, acc, pstate, new_step_state, iter) do
-    key = String.to_atom(name)
+  # The metrics passed to a strict batch function must already have the types
+  # it returns, or they stop matching the compiled template on the second
+  # batch. Metrics may read anything the step returns, including fields it
+  # creates, so the types come from tracing the batch function itself. Only
+  # zeros are returned, so neither the step nor the metrics are computed.
+  defp infer_metrics(_batch_fn, _data, _iter, _step_state, metrics, _jit_opts)
+       when metrics == %{},
+       do: metrics
 
-    case pstate do
-      %{^key => value} -> value
-      %{} -> metric_fn.(acc, List.wrap(new_step_state), iter)
-    end
-  end
-
-  # A metric accumulates in the type of its accumulator merged with the type
-  # of the value it observes, and a metric read straight from the step state
-  # has whatever type the step gives it. The zero each accumulator starts
-  # from must already have that type or the metrics change type after the
-  # first batch and no longer match the template the batch function was
-  # compiled against. Tracing one accumulation from an f32 zero over the
-  # initial step state gives the type without computing the metric.
-  defp init_metrics(metric_fns, _step_state, _jit_opts) when metric_fns == %{},
-    do: %{}
-
-  defp init_metrics(metric_fns, step_state, jit_opts) do
-    infer = fn step_state ->
-      Map.new(metric_fns, fn {name, {_, infer_fn}} ->
-        value = accumulate_metric(name, infer_fn, Nx.tensor(0.0), step_state, step_state, 0)
-        {name, zeros_like(value)}
-      end)
+  defp infer_metrics(batch_fn, data, iter, step_state, metrics, jit_opts) do
+    infer = fn data, iter, step_state, metrics ->
+      {_, new_metrics} = batch_fn.(data, iter, step_state, metrics)
+      zeros_like(new_metrics)
     end
 
-    maybe_jit(infer, [step_state], true, jit_opts)
+    maybe_jit(infer, [data, iter, step_state, metrics], true, jit_opts)
   end
+
+  # Without inferred types, epochs start from the default zeros.
+  defp typed_zeros({:compiled, _, _, %{} = zeros}, _default), do: zeros
+  defp typed_zeros(_batch_fn, default), do: default
 
   # Builds a loss function from an atom, function, or list of. Valid loss
   # functions must be one of an atom matching the name of a function in
@@ -2491,13 +2496,23 @@ defmodule Axon.Loop do
                   " applied to the step state"
       end
 
-    apply_metric =
+    metric_fn =
       case metric do
         metric when is_atom(metric) ->
-          &apply(Axon.Metrics, metric, &1)
+          fn output ->
+            output
+            |> transform_fn.()
+            |> then(&apply(Axon.Metrics, metric, &1))
+          end
 
         metric_fn when is_function(metric) ->
-          &apply(metric_fn, &1)
+          fn output ->
+            output
+            |> transform_fn.()
+            |> then(&apply(metric_fn, &1))
+
+            # |> List.wrap()
+          end
 
         invalid ->
           raise ArgumentError,
@@ -2507,39 +2522,21 @@ defmodule Axon.Loop do
                   " step state and returns a value"
       end
 
-    accumulate =
-      case accumulator do
-        acc_fun when acc_fun in [:running_average, :running_sum] ->
-          &apply(Axon.Metrics, acc_fun, [&1])
+    case accumulator do
+      acc_fun when acc_fun in [:running_average, :running_sum] ->
+        apply(Axon.Metrics, acc_fun, [metric_fn])
 
-        acc_fun when is_function(acc_fun, 3) ->
-          fn metric_fn -> &acc_fun.(&1, apply(metric_fn, &2), &3) end
+      acc_fun when is_function(acc_fun, 3) ->
+        &acc_fun.(&1, apply(metric_fn, &2), &3)
 
-        invalid ->
-          raise ArgumentError,
-                "Invalid accumulation function #{inspect(invalid)}, a valid" <>
-                  " accumulation function is an atom which matches the name" <>
-                  " of an accumulation function in Axon.Metrics, or an arity-3" <>
-                  " function which takes current accumulator, observation, and" <>
-                  " iteration and returns an updated accumulator"
-      end
-
-    metric_fn = accumulate.(fn output -> output |> transform_fn.() |> apply_metric.() end)
-
-    # Used to infer the metric's type from the initial step state. A strict loop
-    # can't keep a field missing from that state past its first batch, so the
-    # accumulator is left as is instead of applying the metric to nil.
-    infer_fn = fn acc, [output], i ->
-      inputs = transform_fn.(output)
-
-      if is_nil(inputs) or (is_list(inputs) and Enum.any?(inputs, &is_nil/1)) do
-        acc
-      else
-        accumulate.(fn _ -> apply_metric.(inputs) end).(acc, [output], i)
-      end
+      invalid ->
+        raise ArgumentError,
+              "Invalid accumulation function #{inspect(invalid)}, a valid" <>
+                " accumulation function is an atom which matches the name" <>
+                " of an accumulation function in Axon.Metrics, or an arity-3" <>
+                " function which takes current accumulator, observation, and" <>
+                " iteration and returns an updated accumulator"
     end
-
-    {metric_fn, infer_fn}
   end
 
   # Builds a filter function from an atom, keyword list, or function. A
