@@ -1266,7 +1266,7 @@ defmodule Axon.LayersTest do
   describe "dynamic_unroll" do
     test "an empty sequence or an empty batch gives an empty output" do
       gru = fn batch ->
-        {Nx.broadcast(0.0, {batch, 8}),
+        {Nx.broadcast(1.5, {batch, 8}),
          %{
            "wir" => Nx.iota({2, 8}, type: {:f, 32}),
            "wiz" => Nx.iota({2, 8}, type: {:f, 32}),
@@ -1302,7 +1302,10 @@ defmodule Axon.LayersTest do
           )
 
         assert Nx.shape(output) == {batch, elem(input_shape, 1), 8}
-        assert Nx.shape(new_carry) == {batch, 8}
+        # no step is taken, or there are no rows, so the carry is unchanged
+        assert_equal(new_carry, carry)
+        assert Nx.type(new_carry) == {:f, 32}
+        assert Nx.type(output) == {:f, 32}
       end
     end
 

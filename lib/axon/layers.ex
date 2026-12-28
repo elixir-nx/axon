@@ -2520,9 +2520,21 @@ defmodule Axon.Layers do
     {Nx.slice_along_axis(output, 0, time_steps, axis: 1), carry}
   end
 
+  # Torchx on Linux rejects padding a tensor with an empty batch axis. An empty
+  # tensor has no values to keep, so the padded result is only zeros.
   deftransformp pad_one_step(tensor) do
-    padding = [{0, 0, 0}, {0, 1, 0} | List.duplicate({0, 0, 0}, Nx.rank(tensor) - 2)]
-    Nx.pad(tensor, 0, padding)
+    if Nx.size(tensor) == 0 do
+      shape = Nx.shape(tensor)
+
+      Nx.broadcast(
+        Nx.tensor(0, type: Nx.type(tensor)),
+        put_elem(shape, 1, elem(shape, 1) + 1),
+        names: Nx.names(tensor)
+      )
+    else
+      padding = [{0, 0, 0}, {0, 1, 0} | List.duplicate({0, 0, 0}, Nx.rank(tensor) - 2)]
+      Nx.pad(tensor, 0, padding)
+    end
   end
 
   deftransformp compute_indices(i, feature_dims) do
