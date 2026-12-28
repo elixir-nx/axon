@@ -125,7 +125,7 @@ Then add Axon to your dependencies:
 ```elixir
 def deps do
   [
-    {:axon, "~> 0.6"}
+    {:axon, "~> 0.9"}
   ]
 end
 ```
@@ -135,8 +135,8 @@ You'll also likely want to include an `Nx` compiler such as `EXLA` for any pract
 ```elixir
 def deps do
   [
-    {:axon, "~> 0.6"},
-    {:exla, "~> 0.6"},
+    {:axon, "~> 0.9"},
+    {:exla, "~> 1.0"},
   ]
 end
 ```

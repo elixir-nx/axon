@@ -148,6 +148,60 @@ defmodule Axon.LossesTest do
         Nx.tensor(7.562242031097412)
       )
     end
+
+    test "sparse softmax loss matches inside jit and eager" do
+      y_true = Nx.tensor([[2], [0], [1]])
+      logits = Nx.tensor([[1.0, 2.0, 0.5], [0.3, 0.1, 0.9], [2.0, 1.0, 0.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.categorical_cross_entropy(y_true, Axon.Activations.softmax(logits),
+          sparse: true,
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(eager, Nx.tensor(1.5547305))
+    end
+
+    test "sparse 1-d softmax loss matches inside jit and eager" do
+      y_true = Nx.tensor([2, 0, 1])
+      logits = Nx.tensor([[1.0, 2.0, 0.5], [0.3, 0.1, 0.9], [2.0, 1.0, 0.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.categorical_cross_entropy(y_true, Axon.Activations.softmax(logits),
+          sparse: true,
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(eager, Nx.tensor(1.5547305))
+    end
+
+    test "dense softmax loss matches inside jit and eager" do
+      y_true = Nx.tensor([[0, 0, 1], [1, 0, 0], [0, 1, 0]])
+      logits = Nx.tensor([[1.0, 2.0, 0.5], [0.3, 0.1, 0.9], [2.0, 1.0, 0.0]])
+
+      loss = fn y_true, logits ->
+        Axon.Losses.categorical_cross_entropy(y_true, Axon.Activations.softmax(logits),
+          sparse: false,
+          reduction: :mean
+        )
+      end
+
+      eager = loss.(y_true, logits)
+      jitted = Nx.Defn.jit(loss).(y_true, logits)
+
+      assert_all_close(eager, jitted)
+      assert_all_close(eager, Nx.tensor(1.5547305))
+    end
   end
 
   describe "ctcloss" do
@@ -257,6 +311,44 @@ defmodule Axon.LossesTest do
           reduction: :mean
         ),
         Nx.tensor(2.472621440887451)
+      )
+    end
+  end
+
+  describe "quantile" do
+    test "accepts both endpoints" do
+      y_true = Nx.tensor([1.0, 0.0])
+      y_pred = Nx.tensor([0.0, 1.0])
+
+      assert_all_close(Axon.Losses.quantile(y_true, y_pred, quantile: 0), Nx.tensor([0.0, 1.0]))
+      assert_all_close(Axon.Losses.quantile(y_true, y_pred, quantile: 1), Nx.tensor([1.0, 0.0]))
+    end
+
+    test "rejects invalid quantiles" do
+      for quantile <- [-0.1, 1.1, :invalid] do
+        assert_raise ArgumentError, ~r/expected :quantile/, fn ->
+          Axon.Losses.quantile(Nx.tensor([1.0]), Nx.tensor([0.0]), quantile: quantile)
+        end
+      end
+    end
+
+    test "charges the quantile for under-prediction and its complement for over-prediction" do
+      y_true = Nx.tensor([10.0, 10.0])
+      y_pred = Nx.tensor([8.0, 12.0])
+
+      assert_all_close(
+        Axon.Losses.quantile(y_true, y_pred, quantile: 0.9),
+        Nx.tensor([1.8, 0.2])
+      )
+    end
+
+    test "is half the mean absolute error at the median" do
+      y_true = Nx.tensor([1.0, 4.0, 2.5])
+      y_pred = Nx.tensor([0.5, 5.0, 2.0])
+
+      assert_all_close(
+        Axon.Losses.quantile(y_true, y_pred, reduction: :mean),
+        Nx.divide(Axon.Losses.mean_absolute_error(y_true, y_pred, reduction: :mean), 2)
       )
     end
   end
