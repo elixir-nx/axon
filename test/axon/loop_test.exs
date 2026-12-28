@@ -856,6 +856,20 @@ defmodule Axon.LoopTest do
         end)
       end
     end
+
+    test "accumulates a metric on a field first set by the step without a fixed template" do
+      step = fn x, state -> Map.put(state, :out, x) end
+
+      for opts <- [[strict?: false], [jit_compile?: false]] do
+        state =
+          step
+          |> Loop.loop(fn _, _ -> %{} end)
+          |> Loop.metric(&Nx.sum/1, "sum", :running_sum, [:out])
+          |> Loop.run([Nx.tensor([1.0]), Nx.tensor([2.0])], %{}, opts)
+
+        assert_equal(state.metrics[0]["sum"], Nx.tensor(3.0))
+      end
+    end
   end
 
   describe "looping" do

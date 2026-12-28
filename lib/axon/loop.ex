@@ -924,8 +924,8 @@ defmodule Axon.Loop do
 
   Accumulation function can be one of the accumulation combinators in Axon.Metrics
   or an arity-3 function of the form: `accumulate(acc, obs, i) :: new_acc`. The
-  accumulator starts from zero in the type of the accumulated value, so a metric
-  over f64 tensors accumulates in f64.
+  accumulator starts from zero. In a JIT-compiled strict loop the zero has the
+  type of the accumulated value, so a metric over f64 tensors accumulates in f64.
   """
   def metric(
         %Loop{metrics: metric_fns} = loop,
@@ -1807,7 +1807,15 @@ defmodule Axon.Loop do
       Logger.debug("Axon.Loop finished initializing loop state in #{us_to_ms(time)}ms")
     end
 
-    zero_metrics = init_metrics(metric_fns, loop_state.step_state, jit_compile?, jit_opts)
+    # Only the compiled batch function needs metric types up front. Otherwise a
+    # metric may read fields the step has yet to create, so it isn't evaluated.
+    zero_metrics =
+      if jit_compile? and strict? do
+        init_metrics(metric_fns, loop_state.step_state, jit_opts)
+      else
+        Map.new(metric_fns, fn {k, _} -> {k, Nx.tensor(0, type: :f32)} end)
+      end
+
     final_metrics_map = loop_state.metrics
     loop_state = %{loop_state | metrics: zero_metrics}
 
@@ -2238,10 +2246,10 @@ defmodule Axon.Loop do
   # first batch and no longer match the template the batch function was
   # compiled against. Tracing one accumulation from an f32 zero over the
   # initial step state gives the type without computing the metric.
-  defp init_metrics(metric_fns, _step_state, _jit_compile?, _jit_opts) when metric_fns == %{},
+  defp init_metrics(metric_fns, _step_state, _jit_opts) when metric_fns == %{},
     do: %{}
 
-  defp init_metrics(metric_fns, step_state, jit_compile?, jit_opts) do
+  defp init_metrics(metric_fns, step_state, jit_opts) do
     infer = fn step_state ->
       Map.new(metric_fns, fn {name, {metric_fn, _}} ->
         value = accumulate_metric(name, metric_fn, Nx.tensor(0.0), step_state, step_state, 0)
@@ -2249,7 +2257,7 @@ defmodule Axon.Loop do
       end)
     end
 
-    maybe_jit(infer, [step_state], jit_compile?, jit_opts)
+    maybe_jit(infer, [step_state], true, jit_opts)
   end
 
   # Builds a loss function from an atom, function, or list of. Valid loss
