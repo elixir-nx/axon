@@ -748,6 +748,7 @@ defmodule Axon.Loop do
   The evaluator returns a step state of the form:
 
       %{
+        x: inputs,
         y_true: labels,
         y_pred: predictions
       }
@@ -1045,12 +1046,7 @@ defmodule Axon.Loop do
       %{model_state: model_state} = step_state
 
       %State{metrics: %{0 => validation_metrics}} =
-        Enum.reduce(metric_fns, evaluator, fn {k, {_, v}}, loop ->
-          # a loss that takes the batch inputs needs them from the evaluator's state too
-          fields = if is_function(v, 3), do: [:y_true, :y_pred, :x], else: [:y_true, :y_pred]
-          metric(loop, v, k, :running_average, fields)
-        end)
-        |> run(validation_data, model_state)
+        run(%{evaluator | metrics: metric_fns}, validation_data, model_state)
 
       metrics =
         validation_metrics
@@ -1821,8 +1817,20 @@ defmodule Axon.Loop do
          jit_opts
        ) do
     case attached_state do
-      %State{} = state ->
-        %{state | max_epoch: max_epochs + state.epoch}
+      %State{step_state: step_state} = state ->
+        # Older supervised checkpoints lack :x. Restore it before strict compilation
+        # so the second batch has the same state structure as the first.
+        step_state =
+          case {step_state, sample_data} do
+            {%{model_state: _, y_true: _, y_pred: _}, {inputs, _}}
+            when not is_map_key(step_state, :x) ->
+              Map.put(step_state, :x, zeros_like(inputs))
+
+            _ ->
+              step_state
+          end
+
+        %{state | max_epoch: max_epochs + state.epoch, step_state: step_state}
 
       nil ->
         step_state = maybe_jit(init_fn, [sample_data, init_state], jit_compile?, jit_opts)
@@ -2114,18 +2122,10 @@ defmodule Axon.Loop do
       new_metrics =
         metrics
         |> Enum.zip_with(metric_fns, fn {k, avg}, {k, {v, _}} ->
-          # In some instances the metric is actually present in the
-          # step state e.g. in a supervised training loop when we
-          # are computing loss but it's already computed as a part
-          # of the step state, so we need to check here
-          metric = String.to_atom(k)
-
-          case pstate do
-            %{^metric => value} ->
-              {k, value}
-
-            %{} ->
-              {k, v.(avg, List.wrap(new_step_state), iter)}
+          # Supervised training already computed the running loss for this batch.
+          case new_step_state do
+            %{loss: loss} when k == "loss" -> {k, loss}
+            _ -> {k, v.(avg, List.wrap(new_step_state), iter)}
           end
         end)
         |> Map.new()
