@@ -3,6 +3,13 @@ defmodule Axon.LearningRateFinderTest do
 
   alias Axon.LearningRateFinder
 
+  describe "gradient/1" do
+    test "uses one-sided differences at the ends and central differences inside" do
+      assert LearningRateFinder.gradient([1, 4, 9, 16]) == [3, 4.0, 6.0, 7]
+      assert LearningRateFinder.gradient([3, 1]) == [-2, -2]
+    end
+  end
+
   describe "suggestion/2" do
     test "picks the rate where the loss falls fastest, skipping the edges" do
       # flat, then a steady drop between points 20 and 40, then flat
