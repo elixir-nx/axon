@@ -958,9 +958,9 @@ defmodule Axon.Loop do
     end
 
     metric_fn = build_metric_fn(metric, accumulate, transform_or_fields)
-    # For internal use we keep the raw metric as well as the compiled metric
-    # function
-    %Loop{loop | metrics: Map.put(metric_fns, name, {metric_fn, metric})}
+    # The declared fields are kept so initialization can tell, without calling
+    # the metric or its transform, which inputs the step state doesn't have yet.
+    %Loop{loop | metrics: Map.put(metric_fns, name, {metric_fn, transform_or_fields})}
   end
 
   @doc """
@@ -2246,18 +2246,37 @@ defmodule Axon.Loop do
   # first batch and no longer match the template the batch function was
   # compiled against. Tracing one accumulation from an f32 zero over the
   # initial step state gives the type without computing the metric.
+  #
+  # A field missing from the initial state can't be kept by a strict loop past
+  # its first batch, so a metric reading one keeps the f32 zero.
   defp init_metrics(metric_fns, _step_state, _jit_opts) when metric_fns == %{},
     do: %{}
 
   defp init_metrics(metric_fns, step_state, jit_opts) do
     infer = fn step_state ->
-      Map.new(metric_fns, fn {name, {metric_fn, _}} ->
-        value = accumulate_metric(name, metric_fn, Nx.tensor(0.0), step_state, step_state, 0)
-        {name, zeros_like(value)}
+      Map.new(metric_fns, fn {name, {metric_fn, transform_or_fields}} ->
+        zero = Nx.tensor(0.0)
+
+        if missing_metric_field?(name, transform_or_fields, step_state) do
+          {name, zero}
+        else
+          value = accumulate_metric(name, metric_fn, zero, step_state, step_state, 0)
+          {name, zeros_like(value)}
+        end
       end)
     end
 
     maybe_jit(infer, [step_state], true, jit_opts)
+  end
+
+  # Function transforms are opaque, so only declared fields are checked.
+  defp missing_metric_field?(_name, transform, _step_state) when is_function(transform),
+    do: false
+
+  # A metric named after a step state entry is read from it directly.
+  defp missing_metric_field?(name, fields, step_state) do
+    not Map.has_key?(step_state, String.to_atom(name)) and
+      Enum.any?(List.wrap(fields), &is_nil(step_state[&1]))
   end
 
   # Builds a loss function from an atom, function, or list of. Valid loss
