@@ -602,7 +602,9 @@ defmodule Axon.Initializers do
 
     # The product of the dimensions before the last two. Dividing the size by the
     # fans instead fails when a dimension is 0.
-    receptive_field_size = shape |> put_elem(rank - 1, 1) |> put_elem(rank - 2, 1) |> Tuple.product()
+    receptive_field_size =
+      shape |> put_elem(rank - 1, 1) |> put_elem(rank - 2, 1) |> Tuple.product()
+
     fan_in = in_size * receptive_field_size
     fan_out = out_size * receptive_field_size
 
