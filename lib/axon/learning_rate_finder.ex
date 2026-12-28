@@ -203,8 +203,8 @@ defmodule Axon.LearningRateFinder do
     record = Map.get(state.handler_metadata, :learning_rate_finder, empty_record())
     step = length(record.losses)
 
-    %{y_true: y_true, y_pred: y_pred} = state.step_state
-    batch_loss = loss_fn.(y_true, y_pred) |> Nx.to_number()
+    %{y_true: y_true, y_pred: y_pred, x: x} = state.step_state
+    batch_loss = loss_fn.(y_true, y_pred, x) |> Nx.to_number()
 
     if is_number(batch_loss) do
       smoothing = opts[:smoothing]

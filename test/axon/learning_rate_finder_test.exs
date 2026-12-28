@@ -103,6 +103,30 @@ defmodule Axon.LearningRateFinderTest do
       assert length(whole_curve.losses) == 60
     end
 
+    test "records an arity-3 loss with the inputs of each batch" do
+      model = Axon.input("x", shape: {nil, 4}) |> Axon.dense(1)
+
+      loss = fn _y_true, y_pred, %{"weight" => weight} ->
+        y_pred |> Nx.sum() |> Nx.multiply(0) |> Nx.add(Nx.mean(weight))
+      end
+
+      data =
+        for weight <- [2.0, 5.0] do
+          {%{"x" => Nx.broadcast(1.0, {2, 4}), "weight" => Nx.broadcast(weight, {2, 1})},
+           Nx.broadcast(0.0, {2, 1})}
+        end
+
+      result =
+        LearningRateFinder.run(model, loss, data,
+          num_training: 2,
+          smoothing: 0.0,
+          early_stop_threshold: nil,
+          seed: 1
+        )
+
+      assert result.losses == [2.0, 5.0]
+    end
+
     test "uses the given optimizer" do
       model = Axon.input("x", shape: {nil, 4}) |> Axon.dense(1)
       parent = self()
