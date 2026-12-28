@@ -73,6 +73,29 @@ defmodule Axon.LoopTest do
       assert_equal(loss, Nx.tensor(5.0))
     end
 
+    test "trainer/3 passes the batch inputs to an arity-3 loss" do
+      model = Axon.input("input", shape: {nil, 1})
+
+      # the weight rides along in the inputs under its own key
+      weighted_loss = fn y_true, y_pred, x ->
+        Nx.mean(Nx.multiply(Nx.abs(Nx.subtract(y_true, y_pred)), x["weight"]))
+      end
+
+      assert %Loop{init: init_fn, step: update_fn} = Loop.trainer(model, weighted_loss, :sgd)
+
+      inputs = %{"input" => Nx.tensor([[1.0], [1.0]]), "weight" => Nx.tensor([[1.0], [3.0]])}
+      targets = Nx.tensor([[3.0], [3.0]])
+
+      pstate = init_fn.({inputs, targets}, Axon.ModelState.empty())
+
+      assert %{x: x, loss: loss} =
+               apply(Nx.Defn.jit(update_fn), [{inputs, targets}, pstate])
+
+      # errors of 2 weighted 1 and 3, averaged
+      assert_equal(loss, Nx.tensor(4.0))
+      assert_equal(x["weight"], Nx.tensor([[1.0], [3.0]]))
+    end
+
     test "trainer/3 returns a supervised training loop with custom optimizer" do
       model = Axon.input("input", shape: {nil, 1})
       optimizer = Polaris.Optimizers.rmsprop(learning_rate: 1.0e-3)
@@ -716,6 +739,19 @@ defmodule Axon.LoopTest do
   end
 
   describe "metrics" do
+    test "a metric named x computes its value instead of returning batch inputs" do
+      model = Axon.input("input")
+      data = [{Nx.tensor([[1.0]]), Nx.tensor([[3.0]])}]
+
+      state =
+        model
+        |> Loop.trainer(:mean_squared_error, :sgd, log: 0)
+        |> Loop.metric(:mean_absolute_error, "x")
+        |> Loop.run(data, Axon.ModelState.empty())
+
+      assert_equal(state.metrics[0]["x"], Nx.tensor(2.0))
+    end
+
     test "uses default names with out of the box metrics" do
       step_fn = fn _, _ -> 1 end
 
@@ -1780,6 +1816,23 @@ defmodule Axon.LoopTest do
   end
 
   describe "from_state" do
+    test "resumes a checkpoint saved before batch inputs were stored" do
+      model = Axon.input("input")
+      loop = Loop.trainer(model, :mean_squared_error, :sgd, log: 0)
+      inputs = Nx.tensor([[1.0]])
+      batch = {inputs, Nx.tensor([[3.0]])}
+      state = Loop.run(loop, [batch], Axon.ModelState.empty())
+
+      restored =
+        %{state | step_state: Map.delete(state.step_state, :x)}
+        |> Loop.serialize_state()
+        |> Loop.deserialize_state()
+
+      resumed = loop |> Loop.from_state(restored) |> Loop.run([batch, batch])
+      assert_equal(resumed.step_state.x, inputs)
+      assert_equal(resumed.step_state.i, Nx.tensor(3))
+    end
+
     test "resumes training from state" do
       model = Axon.input("input") |> Axon.dense(1)
 
@@ -1809,6 +1862,34 @@ defmodule Axon.LoopTest do
   end
 
   describe "validate" do
+    test "uses validation inputs for losses and custom metric fields" do
+      model = Axon.input("input")
+
+      batch = fn weight ->
+        {%{"input" => Nx.tensor([[1.0]]), "weight" => Nx.tensor([[weight]])}, Nx.tensor([[3.0]])}
+      end
+
+      loss = fn target, prediction, x ->
+        Nx.mean(Nx.multiply(Nx.subtract(target, prediction), x["weight"]))
+      end
+
+      metric = fn _target, x -> Nx.mean(x["weight"]) end
+
+      ExUnit.CaptureIO.capture_io(fn ->
+        state =
+          model
+          |> Loop.trainer(loss, :sgd, log: 0)
+          |> Loop.metric(metric, "weight", :running_average, [:y_true, :x])
+          |> Loop.validate(model, [batch.(3.0)])
+          |> Loop.run([batch.(1.0)], Axon.ModelState.empty())
+
+        assert_equal(state.metrics[0]["loss"], Nx.tensor(2.0))
+        assert_equal(state.metrics[0]["weight"], Nx.tensor(1.0))
+        assert_equal(state.metrics[0]["validation_weight"], Nx.tensor(3.0))
+        assert_equal(state.metrics[0]["validation_loss"], Nx.tensor(6.0))
+      end)
+    end
+
     test "keeps a metric's accumulator and transform" do
       model = Axon.input("input", shape: {nil, 1})
 
