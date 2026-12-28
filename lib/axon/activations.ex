@@ -69,7 +69,7 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[2][3]
         [
-          [-0.63, -0.863, -0.95],
+          [-0.633, -0.863, -0.95],
           [1.0, 2.0, 3.0]
         ]
       >
@@ -119,7 +119,7 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[2][3]
         [
-          [-0.63, -0.863, -0.95],
+          [-0.633, -0.863, -0.95],
           [1.0, 2.0, 3.0]
         ]
       >
@@ -152,8 +152,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [0.367, 0.135, 0.0496],
-          [2.7, 7.38, 20.0]
+          [0.367, 0.136, 0.0498],
+          [2.72, 7.38, 20.1]
         ]
       >
 
@@ -172,15 +172,15 @@ defmodule Axon.Activations do
       iex> Axon.Activations.gelu(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [-0.0040496886, -0.04550028, -0.15865526, 0.0, 0.8413447, 1.9544997, 2.9959502]
+        [-0.0040496914, -0.045500267, -0.15865526, 0.0, 0.8413447, 1.9544997, 2.9959502]
       >
 
       iex> Axon.Activations.gelu(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.16, -0.0469, -0.00586],
-          [0.84, 1.95, 2.98]
+          [-0.158, -0.0454, -0.00397],
+          [0.84, 1.95, 3.0]
         ]
       >
 
@@ -192,37 +192,44 @@ defmodule Axon.Activations do
   defblock GeLU, gelu(x) do
     sqrt2 = Nx.sqrt(Nx.tensor(2, type: Nx.type(x)))
 
+    # erfc avoids cancellation in 1 + erf(x / sqrt(2)) for negative inputs.
     x
     |> Nx.divide(sqrt2)
-    |> Nx.erf()
-    |> Nx.add(1)
-    |> Nx.multiply(x)
-    |> Nx.divide(2)
+    |> Nx.negate()
+    |> Nx.erfc()
+    |> Nx.multiply(Nx.divide(x, 2))
   end
 
   @doc ~S"""
   Hard sigmoid activation.
+
+  Computes `alpha * x + beta` and clips the result to `[0, 1]`.
+
+  ## Options
+
+    * `:alpha` - Slope before clipping. Defaults to `1 / 6`.
+    * `:beta` - Offset before clipping. Defaults to `0.5`.
 
   ## Examples
 
       iex> Axon.Activations.hard_sigmoid(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8]
+        [0.0, 0.16666666, 0.3333333, 0.5, 0.6666667, 0.8333334, 1.0]
       >
 
       iex> Axon.Activations.hard_sigmoid(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [0.0, 0.0, 0.0],
-          [0.398, 0.598, 0.797]
+          [0.332, 0.166, 0.0],
+          [0.668, 0.836, 1.0]
         ]
       >
 
   """
   defblock hard_sigmoid(x, opts \\ []) do
-    opts = keyword!(opts, alpha: 0.2, beta: 0.2)
+    opts = keyword!(opts, alpha: 1 / 6, beta: 0.5)
 
     x
     |> Nx.multiply(opts[:alpha])
@@ -234,8 +241,11 @@ defmodule Axon.Activations do
   @doc ~S"""
   Hard sigmoid weighted linear unit activation.
 
+  Multiplies the input by `hard_sigmoid/2`, forwarding the `:alpha` and
+  `:beta` options. With the default options, this gives
+
   $$f(x_i) = \begin{cases} 0 & x_i \leq -3 \newline
-  x & x_i \geq 3 \newline
+  x_i & x_i \geq 3 \newline
   \frac{x_i^2}{6} + \frac{x_i}{2} & otherwise \end{cases}$$
 
   ## Examples
@@ -243,15 +253,15 @@ defmodule Axon.Activations do
       iex> Axon.Activations.hard_silu(Nx.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], names: [:data]))
       #Nx.Tensor<
         f32[data: 7]
-        [-0.0, -0.0, -0.0, 0.0, 0.4, 1.2, 2.4]
+        [-0.0, -0.3333333, -0.3333333, 0.0, 0.6666667, 1.6666667, 3.0]
       >
 
       iex> Axon.Activations.hard_silu(Nx.tensor([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], type: {:bf, 16}, names: [:batch, :data]))
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.0, -0.0, -0.0],
-          [0.398, 1.195, 2.39]
+          [-0.332, -0.332, -0.0],
+          [0.668, 1.67, 3.0]
         ]
       >
 
@@ -368,7 +378,7 @@ defmodule Axon.Activations do
         bf16[batch: 2][data: 1]
         [
           [-0.594],
-          [3.39]
+          [3.4]
         ]
       >
 
@@ -411,7 +421,7 @@ defmodule Axon.Activations do
         bf16[batch: 2][data: 3]
         [
           [-1.31, -2.12, -3.05],
-          [-0.312, -0.126, -0.0483]
+          [-0.312, -0.127, -0.0486]
         ]
       >
 
@@ -435,8 +445,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.404, -1.4, -2.39],
-          [-2.39, -1.4, -0.404]
+          [-0.406, -1.41, -2.4],
+          [-2.4, -1.41, -0.406]
         ]
       >
   """
@@ -470,8 +480,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.3, -0.25, -0.144],
-          [0.863, 1.94, 2.97]
+          [-0.303, -0.252, -0.1455],
+          [0.863, 1.945, 2.98]
         ]
       >
   """
@@ -565,8 +575,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [0.268, 0.119, 0.0474],
-          [0.73, 0.88, 0.95]
+          [0.27, 0.119, 0.0474],
+          [0.73, 0.88, 0.953]
         ]
       >
 
@@ -598,8 +608,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.268, -0.238, -0.142],
-          [0.73, 1.76, 2.84]
+          [-0.27, -0.238, -0.143],
+          [0.73, 1.76, 2.86]
         ]
       >
 
@@ -635,7 +645,7 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-1.09, -1.5, -1.66],
+          [-1.1, -1.516, -1.664],
           [1.05, 2.1, 3.14]
         ]
       >
@@ -684,8 +694,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [0.664, 0.243, 0.0894],
-          [0.0894, 0.243, 0.664]
+          [0.668, 0.245, 0.091],
+          [0.091, 0.245, 0.668]
         ]
       >
 
@@ -732,7 +742,7 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [0.312, 0.126, 0.0483],
+          [0.312, 0.127, 0.0486],
           [1.31, 2.12, 3.05]
         ]
       >
@@ -766,8 +776,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.5, -0.664, -0.75],
-          [0.5, 0.664, 0.75]
+          [-0.5, -0.668, -0.75],
+          [0.5, 0.668, 0.75]
         ]
       >
 
@@ -851,8 +861,8 @@ defmodule Axon.Activations do
       #Nx.Tensor<
         bf16[batch: 2][data: 3]
         [
-          [-0.758, -0.96, -0.992],
-          [0.758, 0.96, 0.992]
+          [-0.76, -0.965, -0.996],
+          [0.76, 0.965, 0.996]
         ]
       >
 
@@ -865,5 +875,5 @@ defmodule Axon.Activations do
     Nx.Defn.Expr.metadata(output, %{logits: input})
   end
 
-  deftransformp wrap(axis), do: List.wrap(axis)
+  deftransformp(wrap(axis), do: List.wrap(axis))
 end

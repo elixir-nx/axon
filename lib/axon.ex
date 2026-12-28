@@ -547,7 +547,18 @@ defmodule Axon do
 
   You may specify the parameter shape as either a static shape or
   as function of the inputs to the given layer. If you specify the
-  parameter shape as a function, it will be given the
+  parameter shape as a function, it will be given the input shapes
+  of the layer, one per input, in the order they were passed to
+  `Axon.layer/3`.
+
+  The variance scaling initializers (`:glorot_uniform` and friends)
+  read a shape the way they read a convolution kernel: the last two
+  axes are fan in and fan out and every leading axis is receptive
+  field. For a parameter with a leading axis that means something
+  else, such as one kernel per group in `{groups, in, out}`, the
+  computed fans are `groups` times too large and the values start
+  `sqrt(groups)` too small. Pass a scaled initializer in that case,
+  for example `Axon.Initializers.glorot_uniform(scale: groups)`.
 
   ## Options
 
@@ -614,7 +625,10 @@ defmodule Axon do
   ## Options
 
     * `:shape` - the expected input shape, use `nil` for dimensions
-      of a dynamic size.
+      of a dynamic size. It may also be a tuple or map of shapes for
+      container inputs. Inputs that do not match raise an `ArgumentError`
+      when the model runs, unless the model is built with
+      `validate_inputs: false` (see `build/2`).
 
     * `:optional` - if `true`, the input may be omitted when using
       the model. This needs to be handled in one of the subsequent
@@ -1127,6 +1141,13 @@ defmodule Axon do
   where `activation` is given by the `:activation` option and both
   `kernel` and `bias` are layer parameters. `units` specifies the
   number of output units.
+
+  The input may have any rank of at least 2. The kernel has shape
+  `{last_input_dim, units}` and is applied along the last axis, so an
+  input of shape `{batch, positions, features}` produces an output of
+  shape `{batch, positions, units}` with the same kernel and bias shared
+  across the positions. This is how a per-timestep linear layer over a
+  sequence is built.
 
   Compiles to `Axon.Layers.dense/4`.
 
@@ -3978,7 +3999,7 @@ defmodule Axon do
   @doc """
   Attaches a hook to the given Axon model.
 
-  Hooks compile down to `Nx.Defn.Kernel.hook/3` and provide the same
+  Hooks compile down to `Nx.Defn.Kernel.io_call/3` and provide the same
   functionality for adding side-effecting operations to a compiled
   model. For example, you can use hooks to inspect intermediate activations,
   send data to an external service, and more.
@@ -4368,6 +4389,228 @@ defmodule Axon do
   end
 
   @doc """
+  Captures a model or subgraph, returning a reusable function.
+
+  This returns an arity-1 function that accepts new inputs and returns
+  the model with rewired inputs. For single-input models, pass an Axon
+  graph directly. For multi-input models, pass a map of input names to
+  Axon graphs.
+
+  This is useful for transfer learning where you want to extract a
+  pretrained model's feature extractor:
+
+      # Load a pretrained model
+      resnet = MyModels.resnet50()
+
+      # Capture at the pooling layer (returns a function)
+      backbone = Axon.capture(resnet, to: "avg_pool")
+
+      # Use with new inputs
+      new_input = Axon.input("my_features")
+      features = backbone.(new_input)
+
+      # Add your own head
+      my_model =
+        features
+        |> Axon.dense(256, activation: :relu)
+        |> Axon.dense(num_classes)
+
+  For models with multiple inputs, pass a map:
+
+      model = Axon.capture(multi_input_model)
+      output = model.(%{"image" => image_input, "text" => text_input})
+
+  You can also capture an entire model without truncation:
+
+      encoder = Axon.capture(encoder_model)
+      encoded = encoder.(my_input)
+
+  `:to` cuts the graph so the named layer becomes the new output.
+  Layers after that point are dropped from the captured model:
+
+      model =
+        Axon.input("features", shape: {nil, 10})
+        |> Axon.dense(32, name: "hidden1")
+        |> Axon.relu(name: "relu1")
+        |> Axon.dense(16, name: "hidden2")
+        |> Axon.dense(2, name: "output")
+
+      backbone = Axon.capture(model, to: "hidden2")
+      new_model = backbone.(Axon.input("x", shape: {nil, 10}))
+      # new_model ends at "hidden2"; "output" is not present
+
+  On multi-output models the same rule applies from the named layer.
+  Capturing a shared trunk layer before the head split returns that
+  single tensor (both heads and the container are cut off). Capturing
+  one head after the split returns only that branch as a single output;
+  sibling heads are not included:
+
+      shared =
+        Axon.input("x", shape: {nil, 4})
+        |> Axon.dense(8, name: "trunk")
+        |> Axon.relu(name: "shared")
+
+      model =
+        Axon.container(%{
+          a: Axon.dense(shared, 2, name: "head_a"),
+          b: Axon.dense(shared, 3, name: "head_b")
+        })
+
+      # Single-tensor backbone up to the shared layer
+      Axon.capture(model, to: "shared")
+
+      # Only head_a; head_b and the container are gone
+      Axon.capture(model, to: "head_a")
+
+  Layer names can be discovered using `Axon.properties/1`:
+
+      Axon.properties(model) |> Map.keys()
+
+  ## Options
+
+    * `:to` - name of the layer that should become the captured model's
+      output. Defaults to the model's original output (entire graph).
+
+  """
+  @doc type: :graph
+  def capture(%Axon{} = axon, opts \\ []) when is_list(opts) do
+    truncated =
+      case Keyword.fetch(opts, :to) do
+        {:ok, layer_name} when is_binary(layer_name) ->
+          name_to_id = build_name_to_id_map(axon)
+
+          target_id =
+            case Map.fetch(name_to_id, layer_name) do
+              {:ok, id} ->
+                id
+
+              :error ->
+                available = name_to_id |> Map.keys() |> Enum.sort()
+
+                raise ArgumentError,
+                      "layer #{inspect(layer_name)} not found in model. " <>
+                        "Available layers: #{inspect(available)}"
+            end
+
+          %Axon{axon | output: target_id}
+
+        {:ok, other} ->
+          raise ArgumentError,
+                "expected :to option to be a string layer name, got: #{inspect(other)}"
+
+        :error ->
+          axon
+      end
+
+    input_name_to_id = get_input_name_to_id_map(truncated)
+
+    fn new_inputs ->
+      rewire_inputs(truncated, input_name_to_id, new_inputs)
+    end
+  end
+
+  defp build_name_to_id_map(%Axon{output: id, nodes: nodes}) do
+    {name_to_id, _, _} = do_build_name_to_id(id, nodes, {%{}, %{}, %{}})
+    name_to_id
+  end
+
+  defp do_build_name_to_id(id, nodes, {_name_to_id, cache, _op_counts} = acc) do
+    case cache do
+      %{^id => _} ->
+        acc
+
+      %{} ->
+        %Axon.Node{parent: parents, name: name_fn, op_name: op_name} = nodes[id]
+
+        {name_to_id, cache, op_counts} =
+          Enum.reduce(parents, acc, fn parent_id, acc ->
+            do_build_name_to_id(parent_id, nodes, acc)
+          end)
+
+        name = name_fn.(op_name, op_counts)
+        op_counts = Map.update(op_counts, op_name, 1, fn x -> x + 1 end)
+        name_to_id = Map.put(name_to_id, name, id)
+
+        {name_to_id, Map.put(cache, id, name), op_counts}
+    end
+  end
+
+  defp get_input_name_to_id_map(%Axon{output: id, nodes: nodes}) do
+    {inorder_nodes, _} = traverse_nodes(id, nodes, [], MapSet.new())
+
+    inorder_nodes
+    |> Enum.filter(fn %Axon.Node{op: op} -> op == :input end)
+    |> Map.new(fn %Axon.Node{id: id, name: name_fn} ->
+      {name_fn.(:input, %{}), id}
+    end)
+  end
+
+  defp rewire_inputs(%Axon{output: output_id, nodes: nodes}, input_name_to_id, new_inputs) do
+    new_inputs_map =
+      case new_inputs do
+        %Axon{} = single_input ->
+          if map_size(input_name_to_id) != 1 do
+            raise ArgumentError,
+                  "model has #{map_size(input_name_to_id)} inputs, expected a map " <>
+                    "with keys: #{inspect(Map.keys(input_name_to_id))}"
+          end
+
+          {input_name, _} = Enum.fetch!(input_name_to_id, 0)
+          %{input_name => single_input}
+
+        %{} = inputs_map ->
+          inputs_map
+
+        other ->
+          raise ArgumentError,
+                "expected an Axon graph or a map of input names to Axon graphs, " <>
+                  "got: #{inspect(other)}"
+      end
+
+    # Validate all expected inputs are provided
+    expected_names = Map.keys(input_name_to_id)
+    provided_names = Map.keys(new_inputs_map)
+
+    missing = expected_names -- provided_names
+    extra = provided_names -- expected_names
+
+    if missing != [] do
+      raise ArgumentError, "missing inputs: #{inspect(missing)}"
+    end
+
+    if extra != [] do
+      raise ArgumentError, "unexpected inputs: #{inspect(extra)}"
+    end
+
+    id_mapping =
+      Map.new(input_name_to_id, fn {name, old_id} ->
+        {old_id, new_inputs_map[name]}
+      end)
+
+    merged_nodes =
+      Enum.reduce(new_inputs_map, nodes, fn {_k, %Axon{nodes: new_nodes}}, acc_nodes ->
+        Map.merge(new_nodes, acc_nodes)
+      end)
+
+    merged_nodes = Map.drop(merged_nodes, Map.values(input_name_to_id))
+
+    updated_nodes =
+      Map.new(merged_nodes, fn {node_id, node} ->
+        updated_parents =
+          Enum.map(node.parent, fn parent_id ->
+            case Map.fetch(id_mapping, parent_id) do
+              {:ok, %Axon{output: new_output_id}} -> new_output_id
+              :error -> parent_id
+            end
+          end)
+
+        {node_id, %{node | parent: updated_parents}}
+      end)
+
+    %Axon{output: output_id, nodes: updated_nodes}
+  end
+
+  @doc """
   Builds the given model to `{init_fn, predict_fn}`.
 
   The given functions can be either given as arguments to `Nx.Defn`
@@ -4412,6 +4655,13 @@ defmodule Axon do
     * `:global_layer_options` - a keyword list of options passed to
       layers that accept said options
 
+    * `:seed` - seed for random parameter initialization. Keys are derived
+      from the resolved layer and parameter names. Defaults to the system time.
+
+    * `:validate_inputs` - if `true`, raises when an input does not match
+      the `:shape` declared in `input/2`, in both `init_fn` and `predict_fn`.
+      Set to `false` to treat declared shapes as hints. Defaults to `true`
+
   All other options are forwarded to the underlying JIT compiler.
   """
   @doc type: :model
@@ -4424,7 +4674,7 @@ defmodule Axon do
     end
 
     {init_fn, predict_fn} = Axon.Compiler.build(model, opts)
-    opts = [on_conflict: :reuse] ++ opts
+    opts = [on_conflict: :reuse] ++ Keyword.delete(opts, :validate_inputs)
     {Nx.Defn.jit(init_fn, opts), Nx.Defn.jit(predict_fn, opts)}
   end
 
@@ -4453,6 +4703,7 @@ defmodule Axon do
       when is_list(opts) do
     {init_fn, predict_fn} = build(model, opts)
     model_state = Axon.ModelState.new(init_params)
+    opts = Keyword.delete(opts, :validate_inputs)
 
     # If there is a disk cache, we only want it to apply to the predict function
     init_opts = if is_binary(opts[:cache]), do: Keyword.delete(opts, :cache), else: opts

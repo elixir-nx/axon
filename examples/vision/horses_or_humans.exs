@@ -1,9 +1,9 @@
 Mix.install([
-  {:stb_image, "~> 0.5.2"},
-  {:axon, "~> 0.5"},
-  {:polaris, "~> 0.1"},
-  {:exla, "~> 0.5"},
-  {:nx, "~> 0.5"}
+  {:stb_image, "~> 1.0"},
+  {:axon, "~> 0.9"},
+  {:polaris, "~> 0.2"},
+  {:exla, "~> 1.0"},
+  {:nx, "~> 1.0"}
 ])
 
 defmodule HorsesOrHumans do
@@ -27,16 +27,20 @@ defmodule HorsesOrHumans do
       {inp, labels} = batch |> Enum.map(&parse_png/1) |> Enum.unzip()
       {Nx.stack(inp), Nx.stack(labels)}
     end)
-    |> Stream.map(fn {:ok, {inp, labels}} -> {augment(inp), labels} end)
+    |> Stream.map(fn {:ok, {inp, labels}} -> {augment(inp, random_key()), labels} end)
     |> Stream.cycle()
   end
 
-  defnp augment(inp) do
+  defp random_key(), do: Nx.Random.key(System.unique_integer([:positive]))
+
+  defnp augment(inp, key) do
     # Normalize
     inp = inp / @channel_value_max
 
     # For now just a random flip
-    if Nx.random_uniform({}) > 0.5 do
+    {flip, _key} = Nx.Random.uniform(key)
+
+    if flip > 0.5 do
       Nx.reverse(inp, axes: [0])
     else
       Nx.reverse(inp, axes: [1])

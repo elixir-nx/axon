@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Breaking Changes
+
+* Inputs are checked against the `:shape` declared in `Axon.input/2`. A wrong rank or a wrong fixed dimension raises an `ArgumentError` that names the input. `nil` dimensions still accept any size, so a fixed size such as `{nil, 224, 224, 3}` now raises for other spatial sizes. Opt out with `validate_inputs: false` on `Axon.build/2`, `Axon.Loop.trainer/4` and `Axon.Loop.train_step/4`.
+
+### Bug Fixes
+
+* Layer state such as batch norm statistics is no longer lost when a node is reached again after a stateful branch, as in `Axon.residual/4`
+* Use the resolved layer names for seeded parameter initialization. Node enumeration order no longer changes the random keys assigned to layers in large models. Initial values can change when the previous node order did not match the layer names.
+
+## v0.9.0 (2026-09-21)
+
+### Enhancements
+
+* Upgrade to Nx ecosystem 1.0
+
 ## v0.8.1 (2026-03-11)
 
 ### Bug Fixes

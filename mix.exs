@@ -2,7 +2,7 @@ defmodule Axon.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/elixir-nx/axon"
-  @version "0.8.1"
+  @version "0.9.0"
 
   def project do
     [
@@ -41,14 +41,14 @@ defmodule Axon.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:nx, "~> 0.13.1", nx_opts()},
-      {:exla, "~> 0.13", [only: :test] ++ exla_opts()},
-      {:torchx, "~> 0.13", [only: :test] ++ torchx_opts()},
+      {:nx, "~> 1.0", nx_opts()},
+      {:exla, "~> 1.0", [only: :test] ++ exla_opts()},
+      {:torchx, "~> 1.0", [only: :test] ++ torchx_opts()},
       {:ex_doc, "~> 0.34", only: :docs},
       {:table_rex, "~> 3.1 or ~> 4.1", optional: true},
-      {:kino, "~> 0.7", optional: true},
+      {:kino, "~> 0.19", optional: true},
       {:kino_vega_lite, "~> 0.1.7", optional: true},
-      {:polaris, "~> 0.1"},
+      {:polaris, "~> 0.2"},
       {:makeup, "~> 1.2.1", only: :docs},
       {:makeup_syntect, "~> 0.1", only: :docs}
     ]
@@ -62,21 +62,19 @@ defmodule Axon.MixProject do
     ]
   end
 
-  # TODO: back to the released Nx once buffer donation (`Nx.donatable/1`,
-  # used by `Axon.Loop.run/4`'s `:donate_state?`) is in a release.
   defp nx_opts do
     if path = System.get_env("AXON_NX_PATH") do
       [path: path, override: true]
     else
-      [github: "elixir-nx/nx", sparse: "nx", override: true]
+      [github: "elixir-nx/nx", branch: "main", sparse: "nx", override: true]
     end
   end
 
   defp exla_opts do
     if path = System.get_env("AXON_EXLA_PATH") do
-      [path: path]
+      [path: path, override: true]
     else
-      [github: "elixir-nx/nx", sparse: "exla", override: true]
+      [github: "elixir-nx/nx", branch: "main", sparse: "exla"]
     end
   end
 
@@ -84,7 +82,7 @@ defmodule Axon.MixProject do
     if path = System.get_env("AXON_TORCHX_PATH") do
       [path: path]
     else
-      []
+      [github: "elixir-nx/nx", branch: "main", sparse: "torchx"]
     end
   end
 
@@ -112,7 +110,6 @@ defmodule Axon.MixProject do
         "guides/training_and_evaluation/custom_models_loss_optimizers.livemd",
         "guides/training_and_evaluation/writing_custom_metrics.livemd",
         "guides/training_and_evaluation/writing_custom_event_handlers.livemd",
-        "guides/serialization/onnx_to_axon.livemd",
         "guides/serialization/saving_and_loading.livemd",
         "guides/cheatsheets/axon_pytorch.cheatmd",
         # Examples
@@ -186,7 +183,8 @@ defmodule Axon.MixProject do
         ],
         Loop: [
           Axon.Loop,
-          Axon.Loop.State
+          Axon.Loop.State,
+          Axon.LearningRateFinder
         ]
       ],
       before_closing_body_tag: &before_closing_body_tag/1
