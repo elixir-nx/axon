@@ -67,7 +67,7 @@ defmodule Axon.Compiler do
         to_model_funs(
           id,
           nodes,
-          {%{}, %{}, %{}, %{parameters: %{}, state: %{}, frozen_parameters: %{}}},
+          {%{}, %{}, %{}, %{parameters: %{}, state: %{}, frozen_parameters: %{}, key_data: []}},
           config
         )
       end)
@@ -172,7 +172,7 @@ defmodule Axon.Compiler do
 
       {time, params} =
         :timer.tc(fn ->
-          param_keys = get_keys(nodes, seed)
+          param_keys = get_keys(model_state_meta.key_data, seed)
 
           {_, {params, _}} =
             init_cache[root_id][:init].(template, init_cache, %{}, stacktrace, param_keys)
@@ -195,16 +195,7 @@ defmodule Axon.Compiler do
     {init_fun, predict_fun}
   end
 
-  defp get_keys(nodes, seed) do
-    {ids_and_data, _op_counts} =
-      Enum.reduce(nodes, {[], %{}}, fn
-        {_, %Axon.Node{id: id, op: op, name: name_fn, parameters: params}}, {keys, op_counts} ->
-          name = name_fn.(op, op_counts)
-          op_counts = Map.update(op_counts, op, 1, &(&1 + 1))
-          keys = get_node_keys(id, name, params, keys)
-          {keys, op_counts}
-      end)
-
+  defp get_keys(ids_and_data, seed) do
     {ids, data} = Enum.unzip(ids_and_data)
     data = List.flatten(data)
 
@@ -1022,6 +1013,11 @@ defmodule Axon.Compiler do
     # op and aggregate op_counts.
     name = name_fn.(op_name, op_counts)
     op_counts = Map.update(op_counts, op_name, 1, fn x -> x + 1 end)
+
+    # Use the layer's resolved name for its random keys. Enumerating the nodes
+    # map separately can assign a different name to the same layer.
+    model_state_meta =
+      Map.update!(model_state_meta, :key_data, &get_node_keys(id, name, layer_params, &1))
 
     # Get parameter metadata for the layer
     model_state_meta =

@@ -569,6 +569,16 @@ defmodule CompilerTest do
   end
 
   describe "dense" do
+    test "a fixed seed reproduces parameters when rebuilding a model with more than 32 nodes" do
+      init = fn ->
+        model = Enum.reduce(1..32, Axon.input("input"), fn _, x -> Axon.dense(x, 2) end)
+        {init_fn, _} = Axon.build(model, seed: 0)
+        init_fn.(Nx.template({1, 2}, :f32), ModelState.empty()).data
+      end
+
+      assert_equal(init.(), init.())
+    end
+
     test "initializes in default case" do
       model = Axon.input("input_0", shape: {nil, 1}) |> Axon.dense(1, name: "dense")
 
