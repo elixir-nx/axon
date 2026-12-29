@@ -73,10 +73,16 @@ defmodule Axon.Pruning do
       a parameter as a list of strings, such as `["dense_0", "kernel"]`
       or `["lstm_0", "input_kernel", "wii"]`, and returns whether that
       parameter should be considered for pruning. The default filter
-      selects every parameter whose path contains a name ending in
-      `"kernel"`, which covers dense, convolution and embedding kernels
-      as well as the input and hidden kernels of recurrent layers, and
-      leaves biases and normalization parameters untouched.
+      selects parameters whose name ends in `"kernel"`, which covers
+      dense, convolution and embedding kernels as well as the input and
+      hidden kernels of recurrent layers, and leaves biases and
+      normalization parameters untouched. The names of layers and blocks
+      are not considered.
+
+      For a model state made with `Axon.ModelState.new/1`, which does not
+      record where layer names end, the parameter name is the last key of
+      the path, or the last two for the gate kernels of recurrent layers,
+      such as `"input_kernel"` followed by `"wii"`.
 
   ## Examples
 
@@ -104,24 +110,33 @@ defmodule Axon.Pruning do
             "expected sparsity to be a number between 0 and 1, got: #{inspect(sparsity)}"
     end
 
-    opts = Keyword.validate!(opts, scope: :global, filter: &default_filter/1)
+    opts = Keyword.validate!(opts, [:filter, scope: :global])
     scope = opts[:scope]
-    filter = opts[:filter]
 
     unless scope in [:global, :tensor] do
       raise ArgumentError, "expected :scope to be :global or :tensor, got: #{inspect(scope)}"
     end
 
-    unless is_function(filter, 1) do
-      raise ArgumentError, "expected :filter to be an arity-1 function, got: #{inspect(filter)}"
-    end
+    filter =
+      case Keyword.fetch(opts, :filter) do
+        :error ->
+          :default
+
+        {:ok, filter} when is_function(filter, 1) ->
+          filter
+
+        {:ok, filter} ->
+          raise ArgumentError,
+                "expected :filter to be an arity-1 function, got: #{inspect(filter)}"
+      end
 
     candidates =
       model_state
       |> parameter_leaves()
-      |> Enum.filter(fn {path, tensor} ->
-        Nx.Type.float?(Nx.type(tensor)) and filter.(path)
+      |> Enum.filter(fn {path, name, tensor} ->
+        Nx.Type.float?(Nx.type(tensor)) and selected?(filter, path, name)
       end)
+      |> Enum.map(fn {path, _name, tensor} -> {path, tensor} end)
       |> Enum.sort_by(fn {path, _} -> path end)
 
     masks =
@@ -133,7 +148,8 @@ defmodule Axon.Pruning do
     Enum.reduce(masks, %{}, fn {path, mask}, acc -> put_path(acc, path, mask) end)
   end
 
-  defp default_filter(path), do: Enum.any?(path, &String.ends_with?(&1, "kernel"))
+  defp selected?(:default, _path, name), do: Enum.any?(name, &String.ends_with?(&1, "kernel"))
+  defp selected?(filter, path, _name), do: filter.(path)
 
   defp tensor_masks(candidates, sparsity) do
     Enum.map(candidates, fn {path, tensor} ->
@@ -201,7 +217,8 @@ defmodule Axon.Pruning do
   Every leaf which has an entry in `mask` is replaced with the same tensor
   with zeros wherever the mask is `0`. Leaves without a mask entry and mask
   entries without a matching leaf are ignored. `mask` is typically produced
-  by `magnitude_mask/3`.
+  by `magnitude_mask/3`. Raises `ArgumentError` if a mask does not have
+  the shape of its parameter.
 
   The first argument may be an `Axon.ModelState` or a nested parameter map
   such as the one returned by `Axon.ModelState.trainable_parameters/1`.
@@ -257,6 +274,13 @@ defmodule Axon.Pruning do
   parameters which are zero when training starts stay exactly zero
   regardless of momentum or weight decay.
 
+  The mask is applied to the updates, after the optimizer has run. The
+  gradients of pruned parameters still reach the optimizer, so anything
+  computed from norms over them, such as
+  `Polaris.Updates.clip_by_global_norm/1` or the trust ratio of
+  `Polaris.Optimizers.lamb/1`, includes them and the kept parameters can
+  take different steps than if the gradients had been masked.
+
   Mask entries for parameters which are not being trained, such as
   frozen parameters, are ignored. The mask is kept in the optimizer
   state, so it lives on the same device as the rest of the training
@@ -285,12 +309,16 @@ defmodule Axon.Pruning do
     )
   end
 
+  # :module_info is exported by every module but is not an optimizer.
   defp optimizer_fns(optimizer) when is_atom(optimizer) do
-    if Code.ensure_loaded?(Polaris.Optimizers) and
-         {optimizer, 0} in Polaris.Optimizers.__info__(:functions) do
-      apply(Polaris.Optimizers, optimizer, [])
+    with true <- optimizer != :module_info,
+         true <- Code.ensure_loaded?(Polaris.Optimizers),
+         true <- function_exported?(Polaris.Optimizers, optimizer, 0),
+         {init_fn, update_fn} = fns when is_function(init_fn, 1) and is_function(update_fn, 3) <-
+           apply(Polaris.Optimizers, optimizer, []) do
+      fns
     else
-      invalid_optimizer!(optimizer)
+      _ -> invalid_optimizer!(optimizer)
     end
   end
 
@@ -324,7 +352,7 @@ defmodule Axon.Pruning do
   def sparsity(%ModelState{} = model_state) do
     model_state
     |> parameter_leaves()
-    |> Enum.reduce(%{}, fn {path, tensor}, acc ->
+    |> Enum.reduce(%{}, fn {path, _name, tensor}, acc ->
       put_path(acc, path, ratio(zero_count(tensor), Nx.size(tensor)))
     end)
   end
@@ -346,7 +374,7 @@ defmodule Axon.Pruning do
     {zeros, total} =
       model_state
       |> parameter_leaves()
-      |> Enum.reduce({0, 0}, fn {_path, tensor}, {zeros, total} ->
+      |> Enum.reduce({0, 0}, fn {_path, _name, tensor}, {zeros, total} ->
         {zeros + zero_count(tensor), total + Nx.size(tensor)}
       end)
 
@@ -354,7 +382,7 @@ defmodule Axon.Pruning do
   end
 
   defp zero_count(tensor) do
-    tensor |> Nx.equal(0) |> Nx.sum() |> Nx.to_number()
+    tensor |> Nx.equal(0) |> Nx.as_type(:u64) |> Nx.sum() |> Nx.to_number()
   end
 
   defp ratio(_zeros, 0), do: 0.0
@@ -362,20 +390,31 @@ defmodule Axon.Pruning do
 
   ## Tree helpers
 
-  # Returns a list of {path, tensor} pairs for every tensor leaf
-  # reachable from the parameters tree of the model state. Tied and
-  # quantized parameters are skipped.
+  # Returns a {path, name, tensor} triple for every tensor leaf reachable
+  # from the parameters tree of the model state, where name is the part of
+  # the path below the layer. Tied and quantized parameters are skipped.
+  #
+  # Graph-built states list the parameter names of each layer.
+  # ModelState.new/1 instead mirrors the data with a nil for every tensor.
   defp parameter_leaves(%ModelState{data: data, parameters: parameters}) do
     collect_leaves(parameters, data, [])
   end
 
   defp collect_leaves(names, data, path) when is_list(names) and is_map(data) do
-    Enum.flat_map(names, fn name -> data_leaves(Map.get(data, name), path ++ [name]) end)
+    Enum.flat_map(names, fn name ->
+      for {leaf_path, tensor} <- data_leaves(Map.get(data, name), [name]) do
+        {path ++ leaf_path, leaf_path, tensor}
+      end
+    end)
   end
 
   defp collect_leaves(tree, data, path) when is_map(tree) and is_map(data) do
     Enum.flat_map(tree, fn {key, subtree} ->
       case data do
+        %{^key => %Nx.Tensor{} = tensor} when is_nil(subtree) ->
+          leaf_path = path ++ [key]
+          [{leaf_path, unmarked_name(leaf_path), tensor}]
+
         %{^key => subdata} when is_map(subdata) and not is_struct(subdata) ->
           collect_leaves(subtree, subdata, path ++ [key])
 
@@ -387,6 +426,18 @@ defmodule Axon.Pruning do
 
   defp collect_leaves(_names, _data, _path), do: []
 
+  # The gate kernels of the LSTM and GRU layers
+  @input_gates ~w(wii wif wig wio wir wiz win)
+  @hidden_gates ~w(whi whf whg who whr whz whn)
+
+  defp unmarked_name(path) do
+    case Enum.take(path, -2) do
+      ["input_kernel", gate] = name when gate in @input_gates -> name
+      ["hidden_kernel", gate] = name when gate in @hidden_gates -> name
+      _ -> Enum.take(path, -1)
+    end
+  end
+
   defp data_leaves(%Nx.Tensor{} = tensor, path), do: [{path, tensor}]
 
   defp data_leaves(%_{}, _path), do: []
@@ -397,22 +448,31 @@ defmodule Axon.Pruning do
 
   defp data_leaves(_other, _path), do: []
 
-  defp mask_tree(tree, mask) do
+  defp mask_tree(tree, mask, path \\ []) do
     Enum.reduce(mask, tree, fn {key, mask_value}, acc ->
       case Map.fetch(acc, key) do
-        {:ok, value} -> Map.put(acc, key, mask_value(value, mask_value))
+        {:ok, value} -> Map.put(acc, key, mask_value(value, mask_value, path ++ [key]))
         :error -> acc
       end
     end)
   end
 
-  defp mask_value(%Nx.Tensor{} = tensor, %Nx.Tensor{} = mask), do: Nx.select(mask, tensor, 0)
-  defp mask_value(%_{} = value, _mask), do: value
+  defp mask_value(%Nx.Tensor{} = tensor, %Nx.Tensor{} = mask, path) do
+    unless Nx.shape(mask) == Nx.shape(tensor) do
+      raise ArgumentError,
+            "mask of shape #{inspect(Nx.shape(mask))} does not match the parameter of shape" <>
+              " #{inspect(Nx.shape(tensor))} at #{inspect(path)}"
+    end
 
-  defp mask_value(tree, mask) when is_map(tree) and is_map(mask) and not is_struct(mask),
-    do: mask_tree(tree, mask)
+    Nx.select(mask, tensor, 0)
+  end
 
-  defp mask_value(value, _mask), do: value
+  defp mask_value(%_{} = value, _mask, _path), do: value
+
+  defp mask_value(tree, mask, path) when is_map(tree) and is_map(mask) and not is_struct(mask),
+    do: mask_tree(tree, mask, path)
+
+  defp mask_value(value, _mask, _path), do: value
 
   defp put_path(map, [key], value), do: Map.put(map, key, value)
 

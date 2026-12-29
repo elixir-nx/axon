@@ -135,6 +135,80 @@ defmodule Axon.PruningTest do
       assert Nx.shape(mask["l"]["hidden_kernel"]["whi"]) == {4, 4}
     end
 
+    test "default filter ignores the names of layers and blocks" do
+      block = Axon.block(&Axon.dense(&1, 4, name: "inner_kernel"), name: "outer_kernel")
+
+      state =
+        Axon.input("x", shape: {nil, 2})
+        |> block.()
+        |> Axon.dense(1, name: "head_kernel")
+        |> init(Nx.template({1, 2}, :f32))
+
+      mask = Pruning.magnitude_mask(state, 0.5)
+
+      assert Map.keys(mask["head_kernel"]) == ["kernel"]
+      assert Map.keys(mask["outer_kernel"]["inner_kernel"]) == ["kernel"]
+    end
+
+    test "prunes nested parameters of a state made with ModelState.new/1" do
+      state =
+        ModelState.new(%{
+          "block_kernel" => %{
+            "dense" => %{"kernel" => @kernel, "bias" => Nx.tensor([1.0])},
+            "lstm" => %{"input_kernel" => %{"wii" => @kernel}}
+          },
+          "out_kernel" => %{"bias" => Nx.tensor([1.0])}
+        })
+
+      {pruned, mask} = Pruning.prune(state, 0.5, scope: :tensor)
+
+      assert Map.keys(mask) == ["block_kernel"]
+      assert Map.keys(mask["block_kernel"]["dense"]) == ["kernel"]
+      assert_equal(mask["block_kernel"]["dense"]["kernel"], @kernel_mask)
+      assert_equal(mask["block_kernel"]["lstm"]["input_kernel"]["wii"], @kernel_mask)
+      assert Pruning.sparsity(pruned)["block_kernel"]["dense"]["kernel"] == 0.5
+      assert Pruning.global_sparsity(pruned) == 8 / 18
+    end
+
+    test "skips tied and quantized leaves of a state made with ModelState.new/1" do
+      quantized =
+        Axon.Quantization.quantize_model_state(
+          Axon.input("x", shape: {nil, 2}) |> Axon.dense(4, name: "d"),
+          dense_state()
+        )
+
+      state =
+        %{
+          "a" => %{"kernel" => @kernel},
+          "b" => %{"kernel" => @kernel},
+          "q" => %{"kernel" => @kernel}
+        }
+        |> ModelState.new()
+        |> ModelState.tie(["b", "kernel"], ["a", "kernel"])
+        |> put_in([Access.key!(:data), "q", "kernel"], quantized.data["d"]["kernel"])
+
+      assert Map.keys(Pruning.magnitude_mask(state, 0.5)) == ["a"]
+      assert Map.keys(Pruning.sparsity(state)) == ["a"]
+    end
+
+    test "tells recurrent gates from layers named like them in a ModelState.new/1 state" do
+      state =
+        ModelState.new(%{
+          "input_kernel" => %{"bias" => Nx.tensor([1.0]), "wii" => @kernel},
+          "hidden_kernel" => %{"bias" => Nx.tensor([1.0])},
+          "gru" => %{
+            "input_kernel" => %{"wir" => @kernel},
+            "hidden_kernel" => %{"whn" => @kernel}
+          }
+        })
+
+      mask = Pruning.magnitude_mask(state, 0.5)
+
+      assert Map.keys(mask["input_kernel"]) == ["wii"]
+      refute Map.has_key?(mask, "hidden_kernel")
+      assert Map.keys(mask["gru"]) == ["hidden_kernel", "input_kernel"]
+    end
+
     test "accepts a custom :filter" do
       mask = Pruning.magnitude_mask(dense_state(), 0.5, filter: &match?(["d", "bias"], &1))
 
@@ -191,6 +265,12 @@ defmodule Axon.PruningTest do
                    "expected :scope to be :global or :tensor, got: :layer",
                    fn -> Pruning.magnitude_mask(dense_state(), 0.5, scope: :layer) end
 
+      for filter <- [nil, :default, fn _, _ -> true end] do
+        assert_raise ArgumentError, ~r/expected :filter to be an arity-1 function/, fn ->
+          Pruning.magnitude_mask(dense_state(), 0.5, filter: filter)
+        end
+      end
+
       assert_raise ArgumentError, ~r/unknown keys \[:method\]/, fn ->
         Pruning.magnitude_mask(dense_state(), 0.5, method: :random)
       end
@@ -239,6 +319,16 @@ defmodule Axon.PruningTest do
       )
 
       assert_equal(pruned.data["l"]["bias"]["bi"], state.data["l"]["bias"]["bi"])
+    end
+
+    test "raises instead of broadcasting a mask of another shape" do
+      mask = %{"d" => %{"kernel" => Nx.tensor([0, 1, 1, 0], type: :u8)}}
+
+      message =
+        "mask of shape {4} does not match the parameter of shape {2, 4}" <>
+          ~s( at ["d", "kernel"])
+
+      assert_raise ArgumentError, message, fn -> Pruning.apply_mask(dense_state(), mask) end
     end
   end
 
@@ -360,8 +450,10 @@ defmodule Axon.PruningTest do
 
       assert_raise ArgumentError, message, fn -> Pruning.masked_optimizer(:nope, %{}) end
 
-      assert_raise ArgumentError, ~r/invalid optimizer :module_info/, fn ->
-        Pruning.masked_optimizer(:module_info, %{})
+      for name <- [:module_info, :__info__] do
+        assert_raise ArgumentError, ~r/invalid optimizer #{inspect(name)}/, fn ->
+          Pruning.masked_optimizer(name, %{})
+        end
       end
     end
   end
