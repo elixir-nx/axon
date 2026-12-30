@@ -19,6 +19,12 @@ defmodule Axon.PruningTest do
     defn apply_mask(model_state, mask), do: Axon.Pruning.apply_mask(model_state, mask)
 
     defn prune(model_state), do: Axon.Pruning.prune(model_state, 0.5)
+
+    defn prune_again(model_state, mask),
+      do: Axon.Pruning.prune(model_state, 0.5, previous_mask: mask)
+
+    defn tensor_mask_again(model_state, mask),
+      do: Axon.Pruning.magnitude_mask(model_state, 0.5, scope: :tensor, previous_mask: mask)
   end
 
   @kernel Nx.tensor([[1.0, -8.0, 3.0, 0.5], [2.0, 7.0, -0.1, 4.0]])
@@ -122,6 +128,18 @@ defmodule Axon.PruningTest do
       assert_equal(pruned.data["bn"]["var"], state.data["bn"]["var"])
       assert_equal(pruned.data["bn"]["gamma"], state.data["bn"]["gamma"])
       assert_equal(pruned.data["d"]["bias"], state.data["d"]["bias"])
+    end
+
+    test "default filter includes numbered separable convolution kernels without biases" do
+      for {op, shape, keys} <- [
+            {:separable_conv2d, {1, 8, 8, 3}, ~w(kernel_1 kernel_2)},
+            {:separable_conv3d, {1, 8, 8, 8, 3}, ~w(kernel_1 kernel_2 kernel_3)}
+          ] do
+        model = apply(Axon, op, [Axon.input("x", shape: shape), 2, [name: "d", kernel_size: 3]])
+        state = init(model, Nx.template(shape, :f32))
+        mask = Pruning.magnitude_mask(state, 0.5)
+        assert Enum.sort(Map.keys(mask["d"])) == keys
+      end
     end
 
     test "default filter selects composite recurrent kernels" do
@@ -361,6 +379,130 @@ defmodule Axon.PruningTest do
     end
   end
 
+  describe "iterative pruning with :previous_mask" do
+    defp two_kernel_state do
+      ModelState.new(%{
+        "a" => %{"kernel" => Nx.tensor([1.0, 2.0, 300.0, 400.0])},
+        "b" => %{"kernel" => Nx.tensor([10.0, 20.0, 30.0, 40.0])}
+      })
+    end
+
+    defp previous_mask do
+      %{
+        "a" => %{"kernel" => u8([1, 1, 0, 0])},
+        "b" => %{"kernel" => u8([1, 1, 1, 1])}
+      }
+    end
+
+    defp u8(list), do: Nx.tensor(list, type: :u8)
+
+    test "prunes a fraction of the remaining weights across the model" do
+      # 6 weights remain, so 3 of them go. The large values which were
+      # already pruned neither come back nor count towards the total.
+      mask = Pruning.magnitude_mask(two_kernel_state(), 0.5, previous_mask: previous_mask())
+
+      assert_equal(mask["a"]["kernel"], u8([0, 0, 0, 0]))
+      assert_equal(mask["b"]["kernel"], u8([0, 1, 1, 1]))
+    end
+
+    test "prunes a fraction of the remaining weights of each tensor" do
+      mask =
+        Pruning.magnitude_mask(two_kernel_state(), 0.5,
+          scope: :tensor,
+          previous_mask: previous_mask()
+        )
+
+      assert_equal(mask["a"]["kernel"], u8([0, 1, 0, 0]))
+      assert_equal(mask["b"]["kernel"], u8([0, 0, 1, 1]))
+    end
+
+    test "compounds over successive calls to prune/3" do
+      {pruned, first} = Pruning.prune(dense_state(), 0.5, filter: &match?(["d", "kernel"], &1))
+
+      # Give the pruned entries the largest magnitudes of the tensor
+      regrown =
+        update_in(
+          pruned,
+          [Access.key!(:data), "d", "kernel"],
+          &Nx.select(first["d"]["kernel"], &1, 100.0)
+        )
+
+      {pruned, second} =
+        Pruning.prune(regrown, 0.5,
+          filter: &match?(["d", "kernel"], &1),
+          previous_mask: first
+        )
+
+      expected = u8([[0, 1, 0, 0], [0, 1, 0, 0]])
+
+      assert_equal(second["d"]["kernel"], expected)
+      assert_equal(pruned.data["d"]["kernel"], Nx.select(expected, @kernel, 0))
+    end
+
+    test "rounds halves up on both the first round and later rounds" do
+      state = ModelState.new(%{"d" => %{"kernel" => Nx.tensor([1.0, 2.0, 3.0, 4.0, 5.0])}})
+      expected = %{"d" => %{"kernel" => u8([0, 0, 0, 1, 1])}}
+      assert_equal(Pruning.magnitude_mask(state, 0.5), expected)
+      dense = Pruning.magnitude_mask(state, 0)
+      assert_equal(InDefn.tensor_mask_again(state, dense), expected)
+    end
+
+    test "rejects a previous mask with a mismatched shape" do
+      assert_raise ArgumentError, ~r/does not match the parameter/, fn ->
+        Pruning.prune(two_kernel_state(), 0.5, previous_mask: %{"a" => %{"kernel" => u8([1])}})
+      end
+    end
+
+    test "keeps the previous mask at sparsity 0" do
+      for scope <- [:global, :tensor] do
+        mask =
+          Pruning.magnitude_mask(two_kernel_state(), 0.0,
+            scope: scope,
+            previous_mask: previous_mask()
+          )
+
+        assert_equal(mask, previous_mask())
+      end
+    end
+
+    test "preserves the previous mask of parameters a new filter leaves out" do
+      previous = Map.take(previous_mask(), ["a"])
+
+      {pruned, mask} =
+        Pruning.prune(two_kernel_state(), 0.5,
+          filter: &match?(["b", "kernel"], &1),
+          previous_mask: previous
+        )
+
+      assert_equal(mask["a"]["kernel"], u8([1, 1, 0, 0]))
+      assert_equal(mask["b"]["kernel"], u8([0, 0, 1, 1]))
+      assert_equal(pruned.data["a"]["kernel"], Nx.tensor([1.0, 2.0, 0.0, 0.0]))
+
+      mask =
+        Pruning.magnitude_mask(two_kernel_state(), 0.5,
+          filter: fn _ -> false end,
+          previous_mask: previous
+        )
+
+      assert_equal(mask, previous)
+    end
+
+    test "takes a mask which is a dynamic argument inside defn" do
+      state = two_kernel_state()
+      previous = previous_mask()
+
+      {pruned, mask} = InDefn.prune_again(state, previous)
+      {expected_pruned, expected_mask} = Pruning.prune(state, 0.5, previous_mask: previous)
+      assert_equal(pruned, expected_pruned)
+      assert_equal(mask, expected_mask)
+
+      assert_equal(
+        InDefn.tensor_mask_again(state, previous),
+        Pruning.magnitude_mask(state, 0.5, scope: :tensor, previous_mask: previous)
+      )
+    end
+  end
+
   describe "sparsity/1 and global_sparsity/1" do
     test "report zero sparsity for a dense state" do
       state = dense_state()
@@ -441,6 +583,62 @@ defmodule Axon.PruningTest do
         Nx.select(mask["d"]["kernel"], 0, trained.data["d"]["kernel"]),
         Nx.broadcast(0.0, {4, 8})
       )
+    end
+
+    test "keeps Adam's learning rate accessible to reduce_lr_on_plateau" do
+      model = Axon.input("x", shape: {nil, 2}) |> Axon.dense(1, name: "d", use_bias: false)
+      x = Nx.tensor([[0.0, 0.0]])
+      {pruned, mask} = Pruning.prune(init(model, x), 0.5)
+      optimizer = Pruning.masked_optimizer(Polaris.Optimizers.adam(learning_rate: 0.01), mask)
+
+      # Zero inputs keep the loss constant, triggering one reduction.
+      result =
+        model
+        |> Axon.Loop.trainer(:mean_squared_error, optimizer, log: 0)
+        |> Axon.Loop.reduce_lr_on_plateau("loss", patience: 1, factor: 0.5)
+        |> Axon.Loop.run([{x, Nx.tensor([[1.0]])}], pruned, epochs: 3)
+
+      assert_all_close(elem(result.step_state.optimizer_state, 0).scale, Nx.tensor(-0.005))
+    end
+
+    test "passes custom map state through to the optimizer on every step" do
+      opt =
+        {fn _ -> %{count: Nx.tensor(0)} end,
+         fn g, %{count: n}, _ -> {g, %{count: Nx.add(n, 1)}} end}
+
+      {init, step} = Pruning.masked_optimizer(opt, %{"w" => u8([1, 0])})
+      params = %{"w" => Nx.tensor([1.0, 0.0])}
+      {_, state} = step.(params, init.(params), params)
+      {_, state} = step.(params, state, params)
+      assert_equal(state.inner.count, Nx.tensor(2))
+    end
+
+    test "masks gradients before the optimizer computes norms over them" do
+      mask = %{"w" => u8([1, 1, 0])}
+      params = %{"w" => Nx.tensor([1.0, 1.0, 0.0])}
+      grads = %{"w" => Nx.tensor([3.0, 4.0, 100.0])}
+
+      {init_fn, update_fn} =
+        Pruning.masked_optimizer(Polaris.Updates.clip_by_global_norm(max_norm: 1.0), mask)
+
+      {updates, _state} = update_fn.(grads, init_fn.(params), params)
+
+      # The norm is 5 without the pruned gradient and about 100 with it
+      assert_all_close(updates["w"], Nx.tensor([0.6, 0.8, 0.0]))
+    end
+
+    test "masks updates the optimizer emits for pruned parameters" do
+      mask = %{"w" => u8([1, 0, 1])}
+      params = %{"w" => Nx.tensor([1.0, 0.0, 1.0])}
+
+      ignore_grads =
+        {fn _ -> %{} end,
+         fn grads, state, _ -> {%{"w" => Nx.broadcast(1.0, grads["w"])}, state} end}
+
+      {init_fn, update_fn} = Pruning.masked_optimizer(ignore_grads, mask)
+      {updates, _state} = update_fn.(params, init_fn.(params), params)
+
+      assert_equal(updates["w"], Nx.tensor([1.0, 0.0, 1.0]))
     end
 
     test "raises on an invalid optimizer" do

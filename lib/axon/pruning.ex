@@ -53,7 +53,9 @@ defmodule Axon.Pruning do
   absolute value and the smallest ones are marked as pruned. The returned
   mask is a nested map that mirrors the model state data and contains a
   `{:u, 8}` tensor (`1` = keep, `0` = pruned) for each selected parameter.
-  Parameters which were not selected are absent from the mask.
+  The number to prune is rounded to the nearest integer, with halves
+  rounded up. For example, pruning 50% of five weights removes three.
+  Unselected parameters are absent unless included in a previous mask.
 
   Only parameters are considered, never state such as batch normalization
   running statistics. Tied parameters (see `Axon.ModelState.tie/4`),
@@ -69,11 +71,18 @@ defmodule Axon.Pruning do
       sparser than others. `:tensor` prunes each selected tensor to
       `sparsity` independently. Defaults to `:global`.
 
+    * `:previous_mask` - a mask from an earlier round. Only remaining
+      weights are ranked and counted. Previously pruned weights stay
+      pruned, even when the filter changes. For example, two rounds of
+      50% pruning leave a quarter of the weights when the count divides
+      evenly.
+
     * `:filter` - an arity-1 function which receives the access path of
       a parameter as a list of strings, such as `["dense_0", "kernel"]`
       or `["lstm_0", "input_kernel", "wii"]`, and returns whether that
       parameter should be considered for pruning. The default filter
-      selects parameters whose name ends in `"kernel"`, which covers
+      selects names ending in `"kernel"` and the numbered kernels of
+      separable convolutions (`"kernel_1"` to `"kernel_3"`). This covers
       dense, convolution and embedding kernels as well as the input and
       hidden kernels of recurrent layers, and leaves biases and
       normalization parameters untouched. The names of layers and blocks
@@ -110,8 +119,13 @@ defmodule Axon.Pruning do
             "expected sparsity to be a number between 0 and 1, got: #{inspect(sparsity)}"
     end
 
-    opts = Keyword.validate!(opts, [:filter, scope: :global])
+    opts = Keyword.validate!(opts, [:filter, scope: :global, previous_mask: %{}])
     scope = opts[:scope]
+    previous = opts[:previous_mask]
+
+    unless is_map(previous) and not is_struct(previous) do
+      raise ArgumentError, "expected :previous_mask to be a nested map"
+    end
 
     unless scope in [:global, :tensor] do
       raise ArgumentError, "expected :scope to be :global or :tensor, got: #{inspect(scope)}"
@@ -139,76 +153,94 @@ defmodule Axon.Pruning do
       |> Enum.map(fn {path, _name, tensor} -> {path, tensor} end)
       |> Enum.sort_by(fn {path, _} -> path end)
 
-    masks =
+    groups =
       case scope do
-        :tensor -> tensor_masks(candidates, sparsity)
-        :global -> global_masks(candidates, sparsity)
+        :tensor -> Enum.map(candidates, &[&1])
+        :global -> if candidates == [], do: [], else: [candidates]
       end
 
-    Enum.reduce(masks, %{}, fn {path, mask}, acc -> put_path(acc, path, mask) end)
-  end
-
-  defp selected?(:default, _path, name), do: Enum.any?(name, &String.ends_with?(&1, "kernel"))
-  defp selected?(filter, path, _name), do: filter.(path)
-
-  defp tensor_masks(candidates, sparsity) do
-    Enum.map(candidates, fn {path, tensor} ->
-      size = Nx.size(tensor)
-      keep = size - round(sparsity * size)
-
-      mask =
-        tensor
-        |> Nx.flatten()
-        |> Nx.abs()
-        |> keep_largest(keep)
-        |> Nx.reshape(Nx.shape(tensor))
-
-      {path, mask}
+    Enum.reduce(groups, previous, fn group, acc ->
+      prune_group(group, sparsity, acc)
     end)
   end
 
-  defp global_masks([], _sparsity), do: []
-
-  defp global_masks(candidates, sparsity) do
-    magnitudes = Enum.map(candidates, fn {_, tensor} -> Nx.abs(Nx.flatten(tensor)) end)
-    total = Enum.reduce(magnitudes, 0, &(Nx.size(&1) + &2))
-    keep = total - round(sparsity * total)
-    global_mask = magnitudes |> Nx.concatenate() |> keep_largest(keep)
-
-    {masks, _offset} =
-      Enum.map_reduce(candidates, 0, fn {path, tensor}, offset ->
-        size = Nx.size(tensor)
-
-        mask =
-          global_mask
-          |> Nx.slice([offset], [size])
-          |> Nx.reshape(Nx.shape(tensor))
-
-        {{path, mask}, offset + size}
-      end)
-
-    masks
+  defp selected?(:default, _path, name) do
+    Enum.any?(name, &(String.ends_with?(&1, "kernel") or &1 in ~w(kernel_1 kernel_2 kernel_3)))
   end
 
-  # Returns a {:u, 8} mask over a flat vector which keeps the `keep`
-  # largest entries. Ties are broken by position, which keeps the exact
-  # count and makes the result deterministic.
-  defp keep_largest(flat, keep) do
-    size = Nx.size(flat)
+  defp selected?(filter, path, _name), do: filter.(path)
+
+  defp prune_group(group, sparsity, previous) do
+    entries =
+      Enum.map(group, fn {path, tensor} ->
+        mask = get_in(previous, path)
+        if mask, do: check_shape!(tensor, mask, path)
+        {path, tensor, mask}
+      end)
+
+    total = Enum.reduce(entries, 0, fn {_, t, _}, n -> n + Nx.size(t) end)
+    mask = group_mask(entries, sparsity, total)
+
+    {result, _} =
+      Enum.reduce(entries, {previous, 0}, fn {path, tensor, _}, {acc, offset} ->
+        size = Nx.size(tensor)
+        part = mask |> Nx.slice([offset], [size]) |> Nx.reshape(Nx.shape(tensor))
+        {put_path(acc, path, part), offset + size}
+      end)
+
+    result
+  end
+
+  defp group_mask(entries, sparsity, total) do
+    active =
+      if Enum.any?(entries, fn {_, _, mask} -> mask != nil end) do
+        entries
+        |> Enum.map(fn
+          {_, tensor, nil} -> Nx.broadcast(Nx.tensor(1, type: :u8), {Nx.size(tensor)})
+          {_, _, mask} -> Nx.flatten(mask)
+        end)
+        |> Nx.concatenate()
+      end
 
     cond do
-      keep >= size ->
-        Nx.broadcast(Nx.tensor(1, type: :u8), {size})
+      sparsity == 0 ->
+        active || Nx.broadcast(Nx.tensor(1, type: :u8), {total})
 
-      keep <= 0 ->
-        Nx.broadcast(Nx.tensor(0, type: :u8), {size})
+      sparsity == 1 or total == 0 ->
+        Nx.broadcast(Nx.tensor(0, type: :u8), {total})
 
       true ->
-        flat
-        |> Nx.argsort(direction: :desc, stable: true)
-        |> Nx.argsort(stable: true)
-        |> Nx.less(keep)
+        magnitudes =
+          entries |> Enum.map(fn {_, t, _} -> Nx.abs(Nx.flatten(t)) end) |> Nx.concatenate()
+
+        if active do
+          # Rank masked entries below every magnitude, including genuine zeros.
+          count = active |> Nx.as_type(:s64) |> Nx.sum()
+          # Torchx rounds ties to even, so implement half-up explicitly.
+          prune =
+            count
+            |> Nx.multiply(Nx.tensor(sparsity, type: :f64))
+            |> Nx.add(0.5)
+            |> Nx.floor()
+            |> Nx.as_type(:s64)
+
+          ranked = Nx.select(active, magnitudes, -1)
+          Nx.logical_and(active, keep_largest(ranked, Nx.subtract(count, prune)))
+        else
+          keep_largest(magnitudes, total - round(sparsity * total))
+        end
     end
+  end
+
+  # Scatter the sorted keep flags back to their original positions. Stable
+  # ordering breaks ties by position without sorting a second time.
+  defp keep_largest(flat, keep) do
+    size = Nx.size(flat)
+    type = if size > 2_147_483_647, do: :s64, else: :s32
+    positions = Nx.argsort(flat, direction: :desc, stable: true, type: type)
+    flags = Nx.less(Nx.iota({size}, type: type), keep)
+    zeros = Nx.broadcast(Nx.tensor(0, type: :u8), {size})
+    Nx.indexed_put(zeros, Nx.new_axis(positions, 1), flags)
   end
 
   @doc """
@@ -255,7 +287,8 @@ defmodule Axon.Pruning do
 
   ## Examples
 
-      {pruned_state, mask} = Axon.Pruning.prune(model_state, 0.5, scope: :tensor)
+      {state, mask} = Axon.Pruning.prune(model_state, 0.5, scope: :tensor)
+      {state, mask} = Axon.Pruning.prune(state, 0.5, scope: :tensor, previous_mask: mask)
 
   """
   deftransform prune(%ModelState{} = model_state, sparsity, opts \\ []) do
@@ -269,17 +302,10 @@ defmodule Axon.Pruning do
   `optimizer` is anything accepted by `Axon.Loop.trainer/4`: an atom
   naming an optimizer in `Polaris.Optimizers` or a tuple of
   `{init_fn, update_fn}`. `mask` is a pruning mask as returned by
-  `magnitude_mask/3` or `prune/3`. The returned optimizer computes the
-  regular updates and then zeroes them wherever the mask is `0`, so
-  parameters which are zero when training starts stay exactly zero
-  regardless of momentum or weight decay.
-
-  The mask is applied to the updates, after the optimizer has run. The
-  gradients of pruned parameters still reach the optimizer, so anything
-  computed from norms over them, such as
-  `Polaris.Updates.clip_by_global_norm/1` or the trust ratio of
-  `Polaris.Optimizers.lamb/1`, includes them and the kept parameters can
-  take different steps than if the gradients had been masked.
+  `magnitude_mask/3` or `prune/3`. The wrapper zeroes gradients at pruned
+  positions before the optimizer computes statistics such as the global
+  gradient norm. It also masks the final updates so momentum and weight
+  decay cannot change pruned weights. Start training with the pruned state.
 
   Mask entries for parameters which are not being trained, such as
   frozen parameters, are ignored. The mask is kept in the optimizer
@@ -302,12 +328,32 @@ defmodule Axon.Pruning do
     # update function as a regular argument.
     mask = Nx.backend_copy(mask, Nx.BinaryBackend)
 
-    Polaris.Updates.stateful(
-      optimizer_fns(optimizer),
-      fn _params -> %{mask: mask} end,
-      fn updates, %{mask: mask} = state, _params -> {mask_tree(updates, mask), state} end
-    )
+    {init, update} = optimizer_fns(optimizer)
+
+    init_fn = fn params -> pack_state(init.(params), mask) end
+
+    update_fn = fn gradients, state, params ->
+      {inner, mask} = unpack_state(state)
+      {updates, next} = update.(mask_tree(gradients, mask), inner, params)
+      {mask_tree(updates, mask), pack_state(next, mask)}
+    end
+
+    {init_fn, update_fn}
   end
+
+  # Preserve Polaris tuple positions. Loop.reduce_lr_on_plateau/3 reads
+  # the learning rate from the first element. Custom states can be any container.
+  defp pack_state(state, mask) when is_tuple(state),
+    do: Tuple.insert_at(state, tuple_size(state), %{mask: mask})
+
+  defp pack_state(state, mask), do: %{inner: state, mask: mask}
+
+  defp unpack_state(state) when is_tuple(state) do
+    last = tuple_size(state) - 1
+    {Tuple.delete_at(state, last), elem(state, last).mask}
+  end
+
+  defp unpack_state(%{inner: state, mask: mask}), do: {state, mask}
 
   # :module_info is exported by every module but is not an optimizer.
   defp optimizer_fns(optimizer) when is_atom(optimizer) do
@@ -457,13 +503,16 @@ defmodule Axon.Pruning do
     end)
   end
 
-  defp mask_value(%Nx.Tensor{} = tensor, %Nx.Tensor{} = mask, path) do
+  defp check_shape!(tensor, mask, path) do
     unless Nx.shape(mask) == Nx.shape(tensor) do
       raise ArgumentError,
             "mask of shape #{inspect(Nx.shape(mask))} does not match the parameter of shape" <>
               " #{inspect(Nx.shape(tensor))} at #{inspect(path)}"
     end
+  end
 
+  defp mask_value(%Nx.Tensor{} = tensor, %Nx.Tensor{} = mask, path) do
+    check_shape!(tensor, mask, path)
     Nx.select(mask, tensor, 0)
   end
 
