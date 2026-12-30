@@ -305,6 +305,10 @@ defmodule Axon.Loop do
   inputs, for a loss that needs something from the batch besides the targets,
   such as a per-sample weight carried under its own input key.
 
+  You can also pass an objective function of the form
+  `objective(forward_fn, model_state, inputs, targets) :: {loss, output}`.
+  See the objective function examples below.
+
   `optimizer` must be an atom matching the name of a valid optimizer in `Polaris.Optimizers`,
   or a `{init_fn, update_fn}` tuple where `init_fn` is an arity-1 function which
   initializes the optimizer state from the model parameters and `update_fn` is an
@@ -327,6 +331,59 @@ defmodule Axon.Loop do
   its structure, metadata, tensor types and axes stable. If the compiled step
   cannot return the previous state on overflow, it raises a runtime error.
 
+  ## Objective functions
+
+  An objective can run several forward passes or read parameters directly.
+  It receives the following arguments:
+
+    * `forward_fn` is the model's forward function in training mode, the
+      same function `Axon.build/2` returns with `mode: :train` (or the
+      `apply_fn` of a `{init_fn, apply_fn}` model). You never need to build
+      the model yourself.
+
+    * `model_state` is the `%Axon.ModelState{}` being trained. The step
+      differentiates `loss` with respect to it, so any parameter you read
+      from `model_state.data` inside the objective is differentiated too.
+      Frozen parameters are excluded from the update.
+
+    * `inputs` and `targets` are the current batch.
+
+  Return `{loss, output}` where:
+
+    * `loss` must be a scalar tensor. It is the unscaled loss; the step
+      applies loss scaling around the objective.
+
+    * `output` must be a map with `:prediction` and `:state` keys, exactly
+      what `forward_fn` returns in training mode. `:prediction` becomes
+      `y_pred` in the step state for metrics and `:state` is the updated
+      state of stateful layers such as batch normalization. When the
+      objective runs the model more than once, return whichever output you
+      want to be treated as the prediction.
+
+  For example, an objective which adds an L2 penalty on a kernel to the loss:
+
+      objective = fn forward_fn, model_state, inputs, targets ->
+        %{prediction: y_pred} = output = forward_fn.(model_state, inputs)
+        penalty = model_state.data["dense_0"]["kernel"] |> Nx.pow(2) |> Nx.sum()
+        loss = Axon.Losses.mean_squared_error(targets, y_pred, reduction: :mean)
+        {Nx.add(loss, Nx.multiply(1.0e-3, penalty)), output}
+      end
+
+      {init_fn, step_fn} = Axon.Loop.train_step(model, objective, :sgd)
+
+  Or one which runs the model twice and compares the two predictions:
+
+      objective = fn forward_fn, model_state, %{"input" => anchor, "positive" => positive}, _targets ->
+        %{prediction: anchor_embedding} = output = forward_fn.(model_state, anchor)
+        %{prediction: positive_embedding} = forward_fn.(model_state, positive)
+        loss = Nx.mean(Nx.pow(Nx.subtract(anchor_embedding, positive_embedding), 2))
+        {loss, output}
+      end
+
+  Objectives run inside the compiled step, so anonymous objectives must use
+  `Nx` functions on tensors (`Nx.add/2` rather than `+`), or be written as
+  `defn` functions.
+
   ## Options
 
     * `:seed` - seed to use when constructing models. Seed controls random initialization
@@ -341,25 +398,17 @@ defmodule Axon.Loop do
       the shapes declared in `Axon.input/2` as hints. Defaults to `true`.
   """
   def train_step(model, loss, optimizer, opts \\ []) do
+    {objective, _metric} = build_objective(loss)
+    build_train_step(model, objective, optimizer, opts)
+  end
+
+  defp build_train_step(model, objective, optimizer, opts) do
     opts = Keyword.validate!(opts, [:seed, :validate_inputs, loss_scale: :identity])
     loss_scale = opts[:loss_scale] || :identity
 
     {init_model_fn, forward_model_fn} = build_model_fns(model, :train, opts)
-    loss_fn = build_loss_fn(loss)
     {init_optimizer_fn, update_optimizer_fn} = build_optimizer_fns(optimizer)
     {init_loss_scale, scale_loss, unscale_grads} = build_loss_scale_fns(loss_scale)
-
-    objective_fn = fn trainable_parameters, model_state, loss_scale_state, inp, tar ->
-      # hack to use trainable parameters as grad
-      model_state = Axon.ModelState.update(model_state, trainable_parameters)
-
-      model_out = forward_model_fn.(model_state, inp)
-      unscaled_loss = loss_fn.(tar, model_out.prediction, inp)
-      check_loss_output!(unscaled_loss)
-      scaled_loss = scale_loss.(unscaled_loss, loss_scale_state)
-
-      {model_out, scaled_loss, unscaled_loss}
-    end
 
     # `select_update` is applied only by the step itself. Type inference needs
     # just the candidate update, and tracing the overflow selection inside
@@ -373,14 +422,18 @@ defmodule Axon.Loop do
         loss: loss
       } = state
 
-      trainable_parameters = Axon.ModelState.trainable_parameters(model_state)
-
-      {{model_out, _batch_scaled_loss, batch_loss}, gradients} =
+      {{model_out, _scaled_loss, batch_loss}, gradients} =
         Nx.Defn.value_and_grad(
-          trainable_parameters,
-          &objective_fn.(&1, model_state, loss_scale_state, inp, tar),
-          fn x -> elem(x, 1) end
+          model_state,
+          fn model_state ->
+            {loss, output} = run_objective!(objective, forward_model_fn, model_state, inp, tar)
+            {output, scale_loss.(loss, loss_scale_state), loss}
+          end,
+          &elem(&1, 1)
         )
+
+      trainable_parameters = Axon.ModelState.trainable_parameters(model_state)
+      gradients = Axon.ModelState.trainable_parameters(gradients)
 
       {gradients, new_loss_scale_state} =
         unscale_grads.(gradients, loss_scale_state)
@@ -429,17 +482,11 @@ defmodule Axon.Loop do
         optimizer_state = init_optimizer_fn.(trainable_parameters)
         loss_scale_state = init_loss_scale.()
 
-        # This traces the forward pass to learn the shape and type of the
-        # prediction, it does not compute it. zeros_like/1 reads only the
-        # shape and type off the traced tensors, so the forward expression
-        # is never referenced by the returned state and never lowered.
-        %{prediction: output} = forward_model_fn.(model_state, inp)
-
         state = %{
           i: Nx.tensor(0),
           x: zeros_like(inp),
           y_true: zeros_like(tar),
-          y_pred: zeros_like(output),
+          y_pred: nil,
           loss: Nx.tensor(0.0),
           model_state: model_state,
           optimizer_state: optimizer_state,
@@ -452,11 +499,12 @@ defmodule Axon.Loop do
         # output and targets, and optimizers initialize their state in f32
         # whatever the parameter type (Polaris does), which then promotes on
         # the first update with f64 gradients. Tracing one step reads the
-        # types the step actually produces; like the forward pass above, the
-        # traced step is never referenced by the returned state and never
-        # lowered.
+        # types the step actually produces. It also gives us the shape of
+        # the objective's prediction, which can differ from the model output.
+        # Only the template is kept, so the traced step is never lowered.
         candidate = fn _, _, updated, _ -> updated end
-        widen_like(state, step_body.({inp, tar}, state, candidate))
+        next = step_body.({inp, tar}, state, candidate)
+        widen_like(%{state | y_pred: zeros_like(next.y_pred)}, next)
 
       data, state ->
         raise_bad_training_inputs!(data, state)
@@ -557,6 +605,21 @@ defmodule Axon.Loop do
                 "Keep the structure, metadata, tensor types and axes stable " <>
                 "and initialize the full optimizer state in init_fn"
       end)
+    end
+  end
+
+  defp run_objective!(objective_fn, forward_fn, model_state, inputs, targets) do
+    case objective_fn.(forward_fn, model_state, inputs, targets) do
+      {loss, %{prediction: _, state: _} = output} ->
+        check_loss_output!(loss)
+        {loss, output}
+
+      other ->
+        raise ArgumentError,
+              "objective function must return a 2-tuple of {loss, output} where" <>
+                " output is a map with :prediction and :state keys, such as the map" <>
+                " returned by the model's forward function in training mode, got: " <>
+                inspect(other)
     end
   end
 
@@ -696,6 +759,11 @@ defmodule Axon.Loop do
   `&Axon.Losses.categorical_cross_entropy(&1, &2, sparse: true, reduction: :mean)`
   as a custom loss.
 
+  You can also pass an objective function of the form
+  `objective(forward_fn, model_state, inputs, targets) :: {loss, output}`.
+  See `train_step/4` for the contract. Objective losses are tracked during
+  training only. Use `metric/5` to register metrics for validation.
+
   `optimizer` must be an atom matching the name of a valid optimizer in `Polaris.Optimizers`,
   or a `{init_fn, update_fn}` tuple where `init_fn` is an arity-1 function which
   initializes the optimizer state from attached parameters and `update_fn` is an
@@ -743,7 +811,7 @@ defmodule Axon.Loop do
 
   ### Custom loss
 
-      loss_fn = fn y_true, y_pred -> Nx.cos(y_true, y_pred) end
+      loss_fn = fn y_true, y_pred -> Nx.mean(Nx.abs(Nx.subtract(y_true, y_pred))) end
 
       model
       |> Axon.Loop.trainer(loss_fn, Polaris.Optimizers.rmsprop(learning_rate: 0.01))
@@ -781,17 +849,19 @@ defmodule Axon.Loop do
   def trainer(model, loss, optimizer, opts \\ []) do
     opts = Keyword.validate!(opts, [:seed, :loss_scale, :validate_inputs, log: 50])
 
-    # Build loss now so we can use it as a metric
-    loss_fn = build_loss_fn(loss)
+    {objective, loss_fn} = build_objective(loss)
     step_opts = Keyword.take(opts, [:loss_scale, :seed, :validate_inputs])
-    {init_fn, step_fn} = train_step(model, loss_fn, optimizer, step_opts)
-
+    {init_fn, step_fn} = build_train_step(model, objective, optimizer, step_opts)
     log_interval = opts[:log] || 50
+    loop = loop(step_fn, init_fn)
 
     loop =
-      step_fn
-      |> loop(init_fn)
-      |> metric(loss_fn, "loss", :running_average, [:y_true, :y_pred, :x])
+      if loss_fn do
+        metric(loop, loss_fn, "loss", :running_average, [:y_true, :y_pred, :x])
+      else
+        # build_batch_fn reads this loss directly from the training step.
+        %Loop{loop | metrics: %{"loss" => {nil, :training_only}}}
+      end
 
     if log_interval > 0 do
       loop
@@ -1103,6 +1173,9 @@ defmodule Axon.Loop do
   Adds a handler function which tests the performance of `model`
   against the given validation set.
 
+  An objective's training loss cannot be recomputed from evaluator outputs,
+  so it is excluded. Explicit metrics retain their transforms and accumulators.
+
   This handler assumes the loop state matches the state initialized
   in a supervised training loop. Typically, you'd call this immediately
   after creating a supervised training loop:
@@ -1150,6 +1223,7 @@ defmodule Axon.Loop do
     event = opts[:event] || :epoch_completed
     filter = opts[:filter] || :always
     evaluator = evaluator(model)
+    metric_fns = Map.reject(metric_fns, fn {_, {_, metric}} -> metric == :training_only end)
 
     validation_loop = fn %State{metrics: metrics, step_state: step_state} = state ->
       %{model_state: model_state} = step_state
@@ -2278,6 +2352,19 @@ defmodule Axon.Loop do
   defp typed_zeros({:compiled, _, _, %{} = zeros}, _default), do: zeros
   defp typed_zeros(_batch_fn, default), do: default
 
+  defp build_objective(objective) when is_function(objective, 4), do: {objective, nil}
+
+  defp build_objective(loss) do
+    loss_fn = build_loss_fn(loss)
+
+    objective = fn forward, state, inputs, targets ->
+      output = forward.(state, inputs)
+      {loss_fn.(targets, output.prediction, inputs), output}
+    end
+
+    {objective, loss_fn}
+  end
+
   # Builds a loss function from an atom, function, or list of. Valid loss
   # functions must be one of an atom matching the name of a function in
   # Axon.Losses, an arity-2 function of the form loss(y_true, y_pred), an
@@ -2332,7 +2419,7 @@ defmodule Axon.Loop do
                 " an arity-2 function of the form loss(y_true, y_pred), an arity-3" <>
                 " function of the form loss(y_true, y_pred, x) which also receives the" <>
                 " batch inputs, or a list of 2-tuples of {loss, weight} for" <>
-                " multi-objective models"
+                " multi-objective models. Training also accepts an arity-4 objective function"
     end
   end
 
