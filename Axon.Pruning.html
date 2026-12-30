@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="x-ua-compatible" content="ie=edge">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="generator" content="ExDoc v0.34.2">
+    <meta name="project" content="Axon v0.9.0">
+
+
+    <title>Axon.Pruning — Axon v0.9.0</title>
+    <link rel="stylesheet" href="dist/html-elixir-F2VRIOKR.css" />
+
+
+    <script src="dist/handlebars.runtime-NWIB6V2M.js"></script>
+    <script src="dist/handlebars.templates-K7URE6B4.js"></script>
+    <script src="dist/sidebar_items-ED1F677A.js"></script>
+    <script src="docs_config.js"></script>
+    <script async src="dist/html-YIPIRHGU.js"></script>
+
+  </head>
+  <body data-type="modules" class="page-module">
+    <script>
+
+      try {
+        var settings = JSON.parse(localStorage.getItem('ex_doc:settings') || '{}');
+
+        if (settings.theme === 'dark' ||
+           ((settings.theme === 'system' || settings.theme == null) &&
+             window.matchMedia('(prefers-color-scheme: dark)').matches)
+           ) {
+          document.body.classList.add('dark')
+        }
+      } catch (error) { }
+    </script>
+
+<div class="body-wrapper">
+
+<button id="sidebar-menu" class="sidebar-button sidebar-toggle" aria-label="toggle sidebar" aria-controls="sidebar">
+  <i class="ri-menu-line ri-lg" title="Collapse/expand sidebar"></i>
+</button>
+
+<nav id="sidebar" class="sidebar">
+
+  <div class="sidebar-header">
+    <div class="sidebar-projectInfo">
+
+        <a href="Axon.html" class="sidebar-projectImage">
+          <img src="assets/logo.png" alt="Axon" />
+        </a>
+
+      <div>
+        <a href="Axon.html" class="sidebar-projectName" translate="no">
+Axon
+        </a>
+        <div class="sidebar-projectVersion" translate="no">
+          v0.9.0
+        </div>
+      </div>
+    </div>
+    <ul id="sidebar-listNav" class="sidebar-listNav" role="tablist">
+      <li>
+        <button id="extras-list-tab-button" role="tab" data-type="extras" aria-controls="extras-tab-panel" aria-selected="true" tabindex="0">
+Pages
+        </button>
+      </li>
+
+        <li>
+          <button id="modules-list-tab-button" role="tab" data-type="modules" aria-controls="modules-tab-panel" aria-selected="false" tabindex="-1">
+            Modules
+          </button>
+        </li>
+
+
+    </ul>
+  </div>
+
+  <div id="extras-tab-panel" class="sidebar-tabpanel" role="tabpanel" aria-labelledby="extras-list-tab-button">
+    <ul id="extras-full-list" class="full-list"></ul>
+  </div>
+
+    <div id="modules-tab-panel" class="sidebar-tabpanel" role="tabpanel" aria-labelledby="modules-list-tab-button" hidden>
+      <ul id="modules-full-list" class="full-list"></ul>
+    </div>
+
+
+</nav>
+
+<main class="content">
+  <output role="status" id="toast"></output>
+
+  <div id="content" class="content-inner">
+    <div class="top-search">
+      <div class="search-settings">
+        <form class="search-bar" action="search.html">
+          <label class="search-label">
+            <span class="sr-only">Search documentation of Axon</span>
+            <input name="q" type="text" class="search-input" placeholder="Press / to search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+          </label>
+          <button type="submit" class="search-button" aria-label="Submit Search">
+            <i class="ri-search-2-line ri-lg" aria-hidden="true" title="Submit search"></i>
+          </button>
+          <button type="button" tabindex="-1" class="search-close-button" aria-hidden="true">
+            <i class="ri-close-line ri-lg" title="Cancel search"></i>
+          </button>
+        </form>
+        <div class="autocomplete">
+        </div>
+        <button class="icon-settings display-settings">
+          <i class="ri-settings-3-line"></i>
+          <span class="sr-only">Settings</span>
+        </button>
+      </div>
+    </div>
+
+<div id="top-content">
+  <h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/pruning.ex#L1" title="View Source" class="icon-action" rel="help">
+        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+        <span class="sr-only">View Source</span>
+      </a>
+
+    <span translate="no">Axon.Pruning</span> 
+    <small class="app-vsn" translate="no">(Axon v0.9.0)</small>
+
+  </h1>
+
+
+    <section id="moduledoc">
+<p>Model pruning.</p><p>Pruning removes weights from a trained model by setting them to zero.
+Most of the parameters in a trained network contribute very little to
+its output, so a large fraction of them can be removed with a small
+loss in accuracy, especially when the pruned model is fine-tuned for
+a few more steps afterwards.</p><p>This module implements <strong>unstructured magnitude pruning</strong> of an
+<a href="Axon.ModelState.html"><code class="inline">Axon.ModelState</code></a>: the parameters with the smallest absolute values
+are zeroed, either against a single global threshold or per tensor.
+Pruning produces a <em>mask</em> alongside the pruned state. The mask is a
+nested map that mirrors the model state data, with a <code class="inline">{:u, 8}</code> tensor
+(<code class="inline">1</code> = keep, <code class="inline">0</code> = pruned) for every pruned parameter. Use it with
+<a href="#masked_optimizer/2"><code class="inline">masked_optimizer/2</code></a> to keep pruned weights at zero while fine-tuning:</p><pre><code class="makeup elixir" translate="no"><span class="c1"># Prune 90% of the kernel weights</span><span class="w">
+</span><span class="p" data-group-id="1048781199-1">{</span><span class="n">pruned_state</span><span class="p">,</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="1048781199-1">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">prune</span><span class="p" data-group-id="1048781199-2">(</span><span class="n">model_state</span><span class="p">,</span><span class="w"> </span><span class="mf">0.9</span><span class="p" data-group-id="1048781199-2">)</span><span class="w">
+
+</span><span class="c1"># Report the resulting sparsity</span><span class="w">
+</span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">global_sparsity</span><span class="p" data-group-id="1048781199-3">(</span><span class="n">pruned_state</span><span class="p" data-group-id="1048781199-3">)</span><span class="w">
+</span><span class="c1">#=&gt; 0.87...</span><span class="w">
+
+</span><span class="c1"># Fine-tune the remaining weights; pruned weights stay at zero</span><span class="w">
+</span><span class="n">trained_state</span><span class="w"> </span><span class="o">=</span><span class="w">
+  </span><span class="n">model</span><span class="w">
+  </span><span class="o">|&gt;</span><span class="w"> </span><span class="nc">Axon.Loop</span><span class="o">.</span><span class="n">trainer</span><span class="p" data-group-id="1048781199-4">(</span><span class="w">
+    </span><span class="ss">:categorical_cross_entropy</span><span class="p">,</span><span class="w">
+    </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">masked_optimizer</span><span class="p" data-group-id="1048781199-5">(</span><span class="ss">:adam</span><span class="p">,</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="1048781199-5">)</span><span class="w">
+  </span><span class="p" data-group-id="1048781199-4">)</span><span class="w">
+  </span><span class="o">|&gt;</span><span class="w"> </span><span class="nc">Axon.Loop</span><span class="o">.</span><span class="n">run</span><span class="p" data-group-id="1048781199-6">(</span><span class="n">data</span><span class="p">,</span><span class="w"> </span><span class="n">pruned_state</span><span class="p">,</span><span class="w"> </span><span class="ss">epochs</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p" data-group-id="1048781199-6">)</span></code></pre><h2 id="module-limitations" class="section-heading">
+  <a href="#module-limitations" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Limitations</span>
+</h2>
+<p>Zeroed weights are still stored densely; this module reduces the number
+of non-zero parameters, not the memory footprint or the latency of the
+model. Taking advantage of sparsity requires backend support for sparse
+tensors or structured pruning, neither of which is implemented here. The
+model graph is never modified, only the model state. Ties between
+parameters of equal magnitude are broken arbitrarily but deterministically.</p>
+    </section>
+
+</div>
+
+  <section id="summary" class="details-list">
+    <h1 class="section-heading">
+      <a class="hover-link" href="#summary">
+        <i class="ri-link-m" aria-hidden="true"></i>
+      </a>
+      <span class="text">Summary</span>
+    </h1>
+<div class="summary-functions summary">
+  <h2>
+    <a href="#functions">Functions</a>
+  </h2>
+
+    <div class="summary-row">
+      <div class="summary-signature">
+        <a href="#apply_mask/2" data-no-tooltip translate="no">apply_mask(model_state_or_params, mask)</a>
+
+      </div>
+
+        <div class="summary-synopsis"><p>Applies a pruning mask to the given model state or parameter map.</p></div>
+
+    </div>
+
+    <div class="summary-row">
+      <div class="summary-signature">
+        <a href="#global_sparsity/1" data-no-tooltip translate="no">global_sparsity(model_state)</a>
+
+      </div>
+
+        <div class="summary-synopsis"><p>Returns the fraction of zero entries across all parameters of the model state.</p></div>
+
+    </div>
+
+    <div class="summary-row">
+      <div class="summary-signature">
+        <a href="#magnitude_mask/3" data-no-tooltip translate="no">magnitude_mask(model_state, sparsity, opts \\ [])</a>
+
+      </div>
+
+        <div class="summary-synopsis"><p>Computes a magnitude-based pruning mask for the given model state.</p></div>
+
+    </div>
+
+    <div class="summary-row">
+      <div class="summary-signature">
+        <a href="#masked_optimizer/2" data-no-tooltip translate="no">masked_optimizer(optimizer, mask)</a>
+
+      </div>
+
+        <div class="summary-synopsis"><p>Wraps an optimizer so that it never updates pruned parameters.</p></div>
+
+    </div>
+
+    <div class="summary-row">
+      <div class="summary-signature">
+        <a href="#prune/3" data-no-tooltip translate="no">prune(model_state, sparsity, opts \\ [])</a>
+
+      </div>
+
+        <div class="summary-synopsis"><p>Prunes the given model state.</p></div>
+
+    </div>
+
+    <div class="summary-row">
+      <div class="summary-signature">
+        <a href="#sparsity/1" data-no-tooltip translate="no">sparsity(model_state)</a>
+
+      </div>
+
+        <div class="summary-synopsis"><p>Returns the fraction of zero entries in each parameter of the model state.</p></div>
+
+    </div>
+
+</div>
+
+  </section>
+
+
+  <section id="functions" class="details-list">
+    <h1 class="section-heading">
+      <a class="hover-link" href="#functions">
+        <i class="ri-link-m" aria-hidden="true"></i>
+      </a>
+      <span class="text">Functions</span>
+    </h1>
+    <div class="functions-list">
+<section class="detail" id="apply_mask/2">
+
+  <div class="detail-header">
+    <a href="#apply_mask/2" class="detail-link" data-no-tooltip title="Link to this function">
+      <i class="ri-link-m" aria-hidden="true"></i>
+      <span class="sr-only">Link to this function</span>
+    </a>
+    <h1 class="signature" translate="no">apply_mask(model_state_or_params, mask)</h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/pruning.ex#L271" class="icon-action" rel="help" title="View Source">
+       <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+       <span class="sr-only">View Source</span>
+     </a>
+
+
+  </div>
+
+  <section class="docstring">
+
+<p>Applies a pruning mask to the given model state or parameter map.</p><p>Every leaf which has an entry in <code class="inline">mask</code> is replaced with the same tensor
+with zeros wherever the mask is <code class="inline">0</code>. Leaves without a mask entry and mask
+entries without a matching leaf are ignored. <code class="inline">mask</code> is typically produced
+by <a href="#magnitude_mask/3"><code class="inline">magnitude_mask/3</code></a>. Raises <a href="https://hexdocs.pm/elixir/ArgumentError.html"><code class="inline">ArgumentError</code></a> if a mask does not have
+the shape of its parameter.</p><p>The first argument may be an <a href="Axon.ModelState.html"><code class="inline">Axon.ModelState</code></a> or a nested parameter map
+such as the one returned by <a href="Axon.ModelState.html#trainable_parameters/1"><code class="inline">Axon.ModelState.trainable_parameters/1</code></a>.</p><h2 id="apply_mask/2-examples" class="section-heading">
+  <a href="#apply_mask/2-examples" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Examples</span>
+</h2>
+<pre><code class="makeup elixir" translate="no"><span class="gp unselectable">iex&gt; </span><span class="n">params</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p" data-group-id="5283348256-1">%{</span><span class="s">&quot;dense&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p" data-group-id="5283348256-2">%{</span><span class="s">&quot;kernel&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nc">Nx</span><span class="o">.</span><span class="n">tensor</span><span class="p" data-group-id="5283348256-3">(</span><span class="p" data-group-id="5283348256-4">[</span><span class="mf">1.0</span><span class="p">,</span><span class="w"> </span><span class="mf">2.0</span><span class="p">,</span><span class="w"> </span><span class="mf">3.0</span><span class="p" data-group-id="5283348256-4">]</span><span class="p" data-group-id="5283348256-3">)</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;bias&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nc">Nx</span><span class="o">.</span><span class="n">tensor</span><span class="p" data-group-id="5283348256-5">(</span><span class="p" data-group-id="5283348256-6">[</span><span class="mf">1.0</span><span class="p" data-group-id="5283348256-6">]</span><span class="p" data-group-id="5283348256-5">)</span><span class="p" data-group-id="5283348256-2">}</span><span class="p" data-group-id="5283348256-1">}</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="n">mask</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p" data-group-id="5283348256-7">%{</span><span class="s">&quot;dense&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p" data-group-id="5283348256-8">%{</span><span class="s">&quot;kernel&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nc">Nx</span><span class="o">.</span><span class="n">tensor</span><span class="p" data-group-id="5283348256-9">(</span><span class="p" data-group-id="5283348256-10">[</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p" data-group-id="5283348256-10">]</span><span class="p">,</span><span class="w"> </span><span class="ss">type</span><span class="p">:</span><span class="w"> </span><span class="ss">:u8</span><span class="p" data-group-id="5283348256-9">)</span><span class="p" data-group-id="5283348256-8">}</span><span class="p" data-group-id="5283348256-7">}</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">apply_mask</span><span class="p" data-group-id="5283348256-11">(</span><span class="n">params</span><span class="p">,</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="5283348256-11">)</span><span class="w">
+</span><span class="p" data-group-id="5283348256-12">%{</span><span class="w">
+  </span><span class="s">&quot;dense&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p" data-group-id="5283348256-13">%{</span><span class="w">
+    </span><span class="s">&quot;bias&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nc">Nx</span><span class="o">.</span><span class="n">tensor</span><span class="p" data-group-id="5283348256-14">(</span><span class="p" data-group-id="5283348256-15">[</span><span class="mf">1.0</span><span class="p" data-group-id="5283348256-15">]</span><span class="p" data-group-id="5283348256-14">)</span><span class="p">,</span><span class="w">
+    </span><span class="s">&quot;kernel&quot;</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nc">Nx</span><span class="o">.</span><span class="n">tensor</span><span class="p" data-group-id="5283348256-16">(</span><span class="p" data-group-id="5283348256-17">[</span><span class="mf">1.0</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0</span><span class="p">,</span><span class="w"> </span><span class="mf">3.0</span><span class="p" data-group-id="5283348256-17">]</span><span class="p" data-group-id="5283348256-16">)</span><span class="w">
+  </span><span class="p" data-group-id="5283348256-13">}</span><span class="w">
+</span><span class="p" data-group-id="5283348256-12">}</span></code></pre>
+  </section>
+</section>
+<section class="detail" id="global_sparsity/1">
+
+  <div class="detail-header">
+    <a href="#global_sparsity/1" class="detail-link" data-no-tooltip title="Link to this function">
+      <i class="ri-link-m" aria-hidden="true"></i>
+      <span class="sr-only">Link to this function</span>
+    </a>
+    <h1 class="signature" translate="no">global_sparsity(model_state)</h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/pruning.ex#L419" class="icon-action" rel="help" title="View Source">
+       <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+       <span class="sr-only">View Source</span>
+     </a>
+
+
+  </div>
+
+  <section class="docstring">
+
+<p>Returns the fraction of zero entries across all parameters of the model state.</p><p>The fraction is computed over the total number of entries, so larger
+parameters weigh more than smaller ones. Parameters are counted as in
+<a href="#sparsity/1"><code class="inline">sparsity/1</code></a>. Returns <code class="inline">0.0</code> for a model state without parameters.</p><h2 id="global_sparsity/1-examples" class="section-heading">
+  <a href="#global_sparsity/1-examples" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Examples</span>
+</h2>
+<pre><code class="makeup elixir" translate="no"><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">global_sparsity</span><span class="p" data-group-id="4418756466-1">(</span><span class="n">pruned_state</span><span class="p" data-group-id="4418756466-1">)</span><span class="w">
+</span><span class="c1">#=&gt; 0.8625</span></code></pre>
+  </section>
+</section>
+<section class="detail" id="magnitude_mask/3">
+
+    <span id="magnitude_mask/2"></span>
+
+  <div class="detail-header">
+    <a href="#magnitude_mask/3" class="detail-link" data-no-tooltip title="Link to this function">
+      <i class="ri-link-m" aria-hidden="true"></i>
+      <span class="sr-only">Link to this function</span>
+    </a>
+    <h1 class="signature" translate="no">magnitude_mask(model_state, sparsity, opts \\ [])</h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/pruning.ex#L116" class="icon-action" rel="help" title="View Source">
+       <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+       <span class="sr-only">View Source</span>
+     </a>
+
+
+  </div>
+
+  <section class="docstring">
+
+<p>Computes a magnitude-based pruning mask for the given model state.</p><p><code class="inline">sparsity</code> is a number between <code class="inline">0</code> and <code class="inline">1</code> giving the fraction of the
+selected parameters to prune. The selected parameters are ranked by
+absolute value and the smallest ones are marked as pruned. The returned
+mask is a nested map that mirrors the model state data and contains a
+<code class="inline">{:u, 8}</code> tensor (<code class="inline">1</code> = keep, <code class="inline">0</code> = pruned) for each selected parameter.
+The number to prune is rounded to the nearest integer, with halves
+rounded up. For example, pruning 50% of five weights removes three.
+Unselected parameters are absent unless included in a previous mask.</p><p>Only parameters are considered, never state such as batch normalization
+running statistics. Tied parameters (see <a href="Axon.ModelState.html#tie/4"><code class="inline">Axon.ModelState.tie/4</code></a>),
+quantized parameters and non-float parameters are skipped.</p><p>This function does not modify the model state. See <a href="#apply_mask/2"><code class="inline">apply_mask/2</code></a> and
+<a href="#prune/3"><code class="inline">prune/3</code></a>.</p><h2 id="magnitude_mask/3-options" class="section-heading">
+  <a href="#magnitude_mask/3-options" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Options</span>
+</h2>
+<ul><li><p><code class="inline">:scope</code> - <code class="inline">:global</code> ranks all selected parameters together, so a
+single threshold is used across the model and some tensors end up
+sparser than others. <code class="inline">:tensor</code> prunes each selected tensor to
+<code class="inline">sparsity</code> independently. Defaults to <code class="inline">:global</code>.</p></li><li><p><code class="inline">:previous_mask</code> - a mask from an earlier round. Only remaining
+weights are ranked and counted. Previously pruned weights stay
+pruned, even when the filter changes. For example, two rounds of
+50% pruning leave a quarter of the weights when the count divides
+evenly.</p></li><li><p><code class="inline">:filter</code> - an arity-1 function which receives the access path of
+a parameter as a list of strings, such as <code class="inline">[&quot;dense_0&quot;, &quot;kernel&quot;]</code>
+or <code class="inline">[&quot;lstm_0&quot;, &quot;input_kernel&quot;, &quot;wii&quot;]</code>, and returns whether that
+parameter should be considered for pruning. The default filter
+selects names ending in <code class="inline">&quot;kernel&quot;</code> and the numbered kernels of
+separable convolutions (<code class="inline">&quot;kernel_1&quot;</code> to <code class="inline">&quot;kernel_3&quot;</code>). This covers
+dense, convolution and embedding kernels as well as the input and
+hidden kernels of recurrent layers, and leaves biases and
+normalization parameters untouched. The names of layers and blocks
+are not considered.</p><p>For a model state made with <a href="Axon.ModelState.html#new/1"><code class="inline">Axon.ModelState.new/1</code></a>, which does not
+record where layer names end, the parameter name is the last key of
+the path, or the last two for the gate kernels of recurrent layers,
+such as <code class="inline">&quot;input_kernel&quot;</code> followed by <code class="inline">&quot;wii&quot;</code>.</p></li></ul><h2 id="magnitude_mask/3-examples" class="section-heading">
+  <a href="#magnitude_mask/3-examples" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Examples</span>
+</h2>
+<pre><code class="makeup elixir" translate="no"><span class="gp unselectable">iex&gt; </span><span class="n">model</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon</span><span class="o">.</span><span class="n">input</span><span class="p" data-group-id="8163669611-1">(</span><span class="s">&quot;x&quot;</span><span class="p">,</span><span class="w"> </span><span class="ss">shape</span><span class="p">:</span><span class="w"> </span><span class="p" data-group-id="8163669611-2">{</span><span class="no">nil</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p" data-group-id="8163669611-2">}</span><span class="p" data-group-id="8163669611-1">)</span><span class="w"> </span><span class="o">|&gt;</span><span class="w"> </span><span class="nc">Axon</span><span class="o">.</span><span class="n">dense</span><span class="p" data-group-id="8163669611-3">(</span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="ss">name</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;dense&quot;</span><span class="p" data-group-id="8163669611-3">)</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="p" data-group-id="8163669611-4">{</span><span class="n">init_fn</span><span class="p">,</span><span class="w"> </span><span class="bp">_</span><span class="p" data-group-id="8163669611-4">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon</span><span class="o">.</span><span class="n">build</span><span class="p" data-group-id="8163669611-5">(</span><span class="n">model</span><span class="p" data-group-id="8163669611-5">)</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="n">model_state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">init_fn</span><span class="o">.</span><span class="p" data-group-id="8163669611-6">(</span><span class="nc">Nx</span><span class="o">.</span><span class="n">template</span><span class="p" data-group-id="8163669611-7">(</span><span class="p" data-group-id="8163669611-8">{</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p" data-group-id="8163669611-8">}</span><span class="p">,</span><span class="w"> </span><span class="ss">:f32</span><span class="p" data-group-id="8163669611-7">)</span><span class="p">,</span><span class="w"> </span><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">empty</span><span class="p" data-group-id="8163669611-9">(</span><span class="p" data-group-id="8163669611-9">)</span><span class="p" data-group-id="8163669611-6">)</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="n">kernel</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Nx</span><span class="o">.</span><span class="n">tensor</span><span class="p" data-group-id="8163669611-10">(</span><span class="p" data-group-id="8163669611-11">[</span><span class="p" data-group-id="8163669611-12">[</span><span class="mf">1.0</span><span class="p">,</span><span class="w"> </span><span class="o">-</span><span class="mf">8.0</span><span class="p">,</span><span class="w"> </span><span class="mf">3.0</span><span class="p">,</span><span class="w"> </span><span class="mf">0.5</span><span class="p" data-group-id="8163669611-12">]</span><span class="p">,</span><span class="w"> </span><span class="p" data-group-id="8163669611-13">[</span><span class="mf">2.0</span><span class="p">,</span><span class="w"> </span><span class="mf">7.0</span><span class="p">,</span><span class="w"> </span><span class="o">-</span><span class="mf">0.1</span><span class="p">,</span><span class="w"> </span><span class="mf">4.0</span><span class="p" data-group-id="8163669611-13">]</span><span class="p" data-group-id="8163669611-11">]</span><span class="p" data-group-id="8163669611-10">)</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="n">model_state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">put_in</span><span class="p" data-group-id="8163669611-14">(</span><span class="n">model_state</span><span class="p">,</span><span class="w"> </span><span class="p" data-group-id="8163669611-15">[</span><span class="nc">Access</span><span class="o">.</span><span class="n">key!</span><span class="p" data-group-id="8163669611-16">(</span><span class="ss">:data</span><span class="p" data-group-id="8163669611-16">)</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;dense&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="8163669611-15">]</span><span class="p">,</span><span class="w"> </span><span class="n">kernel</span><span class="p" data-group-id="8163669611-14">)</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="n">mask</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">magnitude_mask</span><span class="p" data-group-id="8163669611-17">(</span><span class="n">model_state</span><span class="p">,</span><span class="w"> </span><span class="mf">0.5</span><span class="p" data-group-id="8163669611-17">)</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="n">mask</span><span class="p" data-group-id="8163669611-18">[</span><span class="s">&quot;dense&quot;</span><span class="p" data-group-id="8163669611-18">]</span><span class="p" data-group-id="8163669611-19">[</span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="8163669611-19">]</span><span class="w">
+</span><span class="p" data-group-id="8163669611-20">#</span><span class="nc" data-group-id="8163669611-20">Nx.Tensor</span><span class="p" data-group-id="8163669611-20">&lt;</span><span class="w">
+  </span><span class="n">u8</span><span class="p" data-group-id="8163669611-21">[</span><span class="mi">2</span><span class="p" data-group-id="8163669611-21">]</span><span class="p" data-group-id="8163669611-22">[</span><span class="mi">4</span><span class="p" data-group-id="8163669611-22">]</span><span class="w">
+  </span><span class="p" data-group-id="8163669611-23">[</span><span class="w">
+    </span><span class="p" data-group-id="8163669611-24">[</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p" data-group-id="8163669611-24">]</span><span class="p">,</span><span class="w">
+    </span><span class="p" data-group-id="8163669611-25">[</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p" data-group-id="8163669611-25">]</span><span class="w">
+  </span><span class="p" data-group-id="8163669611-23">]</span><span class="w">
+</span><span class="p" data-group-id="8163669611-20">&gt;</span><span class="w">
+</span><span class="gp unselectable">iex&gt; </span><span class="nc">Map</span><span class="o">.</span><span class="n">has_key?</span><span class="p" data-group-id="8163669611-26">(</span><span class="n">mask</span><span class="p" data-group-id="8163669611-27">[</span><span class="s">&quot;dense&quot;</span><span class="p" data-group-id="8163669611-27">]</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;bias&quot;</span><span class="p" data-group-id="8163669611-26">)</span><span class="w">
+</span><span class="no">false</span></code></pre>
+  </section>
+</section>
+<section class="detail" id="masked_optimizer/2">
+
+  <div class="detail-header">
+    <a href="#masked_optimizer/2" class="detail-link" data-no-tooltip title="Link to this function">
+      <i class="ri-link-m" aria-hidden="true"></i>
+      <span class="sr-only">Link to this function</span>
+    </a>
+    <h1 class="signature" translate="no">masked_optimizer(optimizer, mask)</h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/pruning.ex#L324" class="icon-action" rel="help" title="View Source">
+       <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+       <span class="sr-only">View Source</span>
+     </a>
+
+
+  </div>
+
+  <section class="docstring">
+
+<p>Wraps an optimizer so that it never updates pruned parameters.</p><p><code class="inline">optimizer</code> is anything accepted by <a href="Axon.Loop.html#trainer/4"><code class="inline">Axon.Loop.trainer/4</code></a>: an atom
+naming an optimizer in <a href="https://hexdocs.pm/polaris/0.2.0/Polaris.Optimizers.html"><code class="inline">Polaris.Optimizers</code></a> or a tuple of
+<code class="inline">{init_fn, update_fn}</code>. <code class="inline">mask</code> is a pruning mask as returned by
+<a href="#magnitude_mask/3"><code class="inline">magnitude_mask/3</code></a> or <a href="#prune/3"><code class="inline">prune/3</code></a>. The wrapper zeroes gradients at pruned
+positions before the optimizer computes statistics such as the global
+gradient norm. It also masks the final updates so momentum and weight
+decay cannot change pruned weights. Start training with the pruned state.</p><p>Mask entries for parameters which are not being trained, such as
+frozen parameters, are ignored. The mask is kept in the optimizer
+state, so it lives on the same device as the rest of the training
+state and is included in checkpoints.</p><h2 id="masked_optimizer/2-examples" class="section-heading">
+  <a href="#masked_optimizer/2-examples" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Examples</span>
+</h2>
+<pre><code class="makeup elixir" translate="no"><span class="p" data-group-id="8378811800-1">{</span><span class="n">pruned_state</span><span class="p">,</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="8378811800-1">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">prune</span><span class="p" data-group-id="8378811800-2">(</span><span class="n">model_state</span><span class="p">,</span><span class="w"> </span><span class="mf">0.9</span><span class="p" data-group-id="8378811800-2">)</span><span class="w">
+
+</span><span class="n">model</span><span class="w">
+</span><span class="o">|&gt;</span><span class="w"> </span><span class="nc">Axon.Loop</span><span class="o">.</span><span class="n">trainer</span><span class="p" data-group-id="8378811800-3">(</span><span class="ss">:categorical_cross_entropy</span><span class="p">,</span><span class="w"> </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">masked_optimizer</span><span class="p" data-group-id="8378811800-4">(</span><span class="ss">:adam</span><span class="p">,</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="8378811800-4">)</span><span class="p" data-group-id="8378811800-3">)</span><span class="w">
+</span><span class="o">|&gt;</span><span class="w"> </span><span class="nc">Axon.Loop</span><span class="o">.</span><span class="n">run</span><span class="p" data-group-id="8378811800-5">(</span><span class="n">data</span><span class="p">,</span><span class="w"> </span><span class="n">pruned_state</span><span class="p">,</span><span class="w"> </span><span class="ss">epochs</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p" data-group-id="8378811800-5">)</span></code></pre>
+  </section>
+</section>
+<section class="detail" id="prune/3">
+
+    <span id="prune/2"></span>
+
+  <div class="detail-header">
+    <a href="#prune/3" class="detail-link" data-no-tooltip title="Link to this function">
+      <i class="ri-link-m" aria-hidden="true"></i>
+      <span class="sr-only">Link to this function</span>
+    </a>
+    <h1 class="signature" translate="no">prune(model_state, sparsity, opts \\ [])</h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/pruning.ex#L294" class="icon-action" rel="help" title="View Source">
+       <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+       <span class="sr-only">View Source</span>
+     </a>
+
+
+  </div>
+
+  <section class="docstring">
+
+<p>Prunes the given model state.</p><p>Computes a magnitude-based mask with <a href="#magnitude_mask/3"><code class="inline">magnitude_mask/3</code></a> and applies it
+with <a href="#apply_mask/2"><code class="inline">apply_mask/2</code></a>. Returns a tuple of the pruned model state and the
+mask. Accepts the same options as <a href="#magnitude_mask/3"><code class="inline">magnitude_mask/3</code></a>.</p><h2 id="prune/3-examples" class="section-heading">
+  <a href="#prune/3-examples" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Examples</span>
+</h2>
+<pre><code class="makeup elixir" translate="no"><span class="p" data-group-id="6851104983-1">{</span><span class="n">state</span><span class="p">,</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="6851104983-1">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">prune</span><span class="p" data-group-id="6851104983-2">(</span><span class="n">model_state</span><span class="p">,</span><span class="w"> </span><span class="mf">0.5</span><span class="p">,</span><span class="w"> </span><span class="ss">scope</span><span class="p">:</span><span class="w"> </span><span class="ss">:tensor</span><span class="p" data-group-id="6851104983-2">)</span><span class="w">
+</span><span class="p" data-group-id="6851104983-3">{</span><span class="n">state</span><span class="p">,</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="6851104983-3">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">prune</span><span class="p" data-group-id="6851104983-4">(</span><span class="n">state</span><span class="p">,</span><span class="w"> </span><span class="mf">0.5</span><span class="p">,</span><span class="w"> </span><span class="ss">scope</span><span class="p">:</span><span class="w"> </span><span class="ss">:tensor</span><span class="p">,</span><span class="w"> </span><span class="ss">previous_mask</span><span class="p">:</span><span class="w"> </span><span class="n">mask</span><span class="p" data-group-id="6851104983-4">)</span></code></pre>
+  </section>
+</section>
+<section class="detail" id="sparsity/1">
+
+  <div class="detail-header">
+    <a href="#sparsity/1" class="detail-link" data-no-tooltip title="Link to this function">
+      <i class="ri-link-m" aria-hidden="true"></i>
+      <span class="sr-only">Link to this function</span>
+    </a>
+    <h1 class="signature" translate="no">sparsity(model_state)</h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/pruning.ex#L398" class="icon-action" rel="help" title="View Source">
+       <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+       <span class="sr-only">View Source</span>
+     </a>
+
+
+  </div>
+
+  <section class="docstring">
+
+<p>Returns the fraction of zero entries in each parameter of the model state.</p><p>The result is a nested map mirroring the parameters of the model state
+with a float per parameter. Composite parameters such as the kernels of
+recurrent layers produce nested maps. Tied and quantized parameters are
+skipped, and state is not included.</p><h2 id="sparsity/1-examples" class="section-heading">
+  <a href="#sparsity/1-examples" class="hover-link">
+    <i class="ri-link-m" aria-hidden="true"></i>
+  </a>
+  <span class="text">Examples</span>
+</h2>
+<pre><code class="makeup elixir" translate="no"><span class="nc">Axon.Pruning</span><span class="o">.</span><span class="n">sparsity</span><span class="p" data-group-id="2693961124-1">(</span><span class="n">pruned_state</span><span class="p" data-group-id="2693961124-1">)</span><span class="w">
+</span><span class="c1">#=&gt; %{&quot;dense_0&quot; =&gt; %{&quot;bias&quot; =&gt; 0.0, &quot;kernel&quot; =&gt; 0.9}}</span></code></pre>
+  </section>
+</section>
+
+    </div>
+  </section>
+
+    <footer class="footer">
+      <p>
+
+          <span class="line">
+            <a href="https://hex.pm/packages/axon/0.9.0" class="footer-hex-package">Hex Package</a>
+
+            <a href="https://preview.hex.pm/preview/axon/0.9.0">Hex Preview</a>
+
+          </span>
+
+        <span class="line">
+          <button class="a-main footer-button display-quick-switch" title="Search HexDocs packages">
+            Search HexDocs
+          </button>
+
+            <a href="Axon.epub" title="ePub version">
+              Download ePub version
+            </a>
+
+        </span>
+      </p>
+
+      <p class="built-using">
+        Built using
+        <a href="https://github.com/elixir-lang/ex_doc" title="ExDoc" target="_blank" rel="help noopener" translate="no">ExDoc</a> (v0.34.2) for the
+
+          <a href="https://elixir-lang.org" title="Elixir" target="_blank" translate="no">Elixir programming language</a>
+
+      </p>
+
+    </footer>
+  </div>
+</main>
+</div>
+<!-- Render math with KaTeX -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.13.0/dist/katex.min.css" integrity="sha384-t5CR+zwDAROtph0PXGte6ia8heboACF9R5l/DiY+WZ3P2lxNgvJkQk5n7GPvLMYw" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.13.0/dist/katex.min.js" integrity="sha384-FaFLTlohFghEIZkw6VGwmf9ISTubWAVYW8tG8+w2LAIftJEULZABrF9PPFv+tVkH" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.13.0/dist/contrib/auto-render.min.js" integrity="sha384-bHBqxz8fokvgoJ/sc17HODNxa42TlaEhB+w8ZJXTc2nZf1VgEaFZeZvT4Mznfz0v" crossorigin="anonymous"></script>
+<script>
+  document.addEventListener("DOMContentLoaded", function() {
+    renderMathInElement(document.body, {
+      delimiters: [
+        { left: "$$", right: "$$", display: true },
+        { left: "$", right: "$", display: false },
+      ]
+    });
+  });
+</script>
+
+<!-- Render diagrams with Mermaid -->
+<script src="https://cdn.jsdelivr.net/npm/mermaid@8.13.3/dist/mermaid.min.js"></script>
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    mermaid.initialize({ startOnLoad: false });
+    let id = 0;
+    for (const codeEl of document.querySelectorAll("pre code.mermaid")) {
+      const preEl = codeEl.parentElement;
+      const graphDefinition = codeEl.textContent;
+      const graphEl = document.createElement("div");
+      const graphId = "mermaid-graph-" + id++;
+      mermaid.render(graphId, graphDefinition, function (svgSource, bindListeners) {
+        graphEl.innerHTML = svgSource;
+        bindListeners && bindListeners(graphEl);
+        preEl.insertAdjacentElement("afterend", graphEl);
+        preEl.remove();
+      });
+    }
+  });
+</script>
+
+  </body>
+</html>
