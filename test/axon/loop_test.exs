@@ -967,6 +967,75 @@ defmodule Axon.LoopTest do
     end
   end
 
+  describe "constraints on frozen and tied parameters" do
+    test "a graph-frozen weight inside a block is not projected" do
+      weight = fn x ->
+        w =
+          Axon.param("a", {1, 1},
+            constraint: :non_negative,
+            initializer: fn shape, type -> Nx.broadcast(Nx.tensor(-1.0, type: type), shape) end
+          )
+
+        Axon.layer(fn x, w, _ -> Nx.multiply(x, w) end, [x, %{w | frozen: true}], name: "inner")
+      end
+
+      model = Axon.block(weight, name: "block").(Axon.input("x"))
+      {init_fn, step_fn} = Loop.train_step(model, :mean_squared_error, :sgd)
+      batch = {Nx.tensor([[1.0]]), Nx.tensor([[1.0]])}
+
+      state = init_fn.(batch, Axon.ModelState.empty())
+      trained = step_fn.(batch, state).model_state
+
+      assert trained.frozen_parameters == %{"block" => %{"inner" => ["a"]}}
+      assert_equal(trained.data["block"]["inner"]["a"], Nx.tensor([[-1.0]]))
+    end
+
+    test "trains a tied weight through both of its uses and constrains its source" do
+      model =
+        Axon.input("x")
+        |> Axon.dense(2,
+          name: "a",
+          use_bias: false,
+          kernel_initializer: fn shape, type ->
+            Nx.broadcast(Nx.tensor(-1.0, type: type), shape)
+          end
+        )
+        |> Axon.dense(2, name: "b", use_bias: false)
+
+      {build, _} = Axon.build(model)
+      x = Nx.tensor([[1.0, 1.0]])
+
+      tied =
+        build.(x, Axon.ModelState.empty())
+        |> Axon.ModelState.tie(["b", "kernel"], ["a", "kernel"])
+
+      # The gradient of the shared kernel sums to -12, -6 from each use
+      for {constraint, expected} <- [{&Nx.min(&1, 0), -0.88}, {&Nx.max(&1, 0), 0.0}] do
+        state = Axon.ModelState.constrain(tied, &(&1 == ["a", "kernel"]), constraint)
+        {init_fn, step_fn} = Loop.train_step(model, :mean_squared_error, :sgd)
+        trained = step_fn.({x, x}, init_fn.({x, x}, state)).model_state
+
+        assert_all_close(trained.data["a"]["kernel"], Nx.broadcast(expected, {2, 2}))
+
+        assert %Axon.ModelState.SharedParameter{path: ["a", "kernel"]} =
+                 trained.data["b"]["kernel"]
+      end
+
+      # The compiled loop keeps the reference across steps
+      state = Axon.ModelState.constrain(tied, &(&1 == ["a", "kernel"]), &Nx.max(&1, 0))
+
+      ExUnit.CaptureIO.capture_io(fn ->
+        trained =
+          model
+          |> Loop.trainer(:mean_squared_error, :adam, loss_scale: :dynamic)
+          |> Loop.run([{x, x}, {x, x}], state, epochs: 2)
+
+        assert %Axon.ModelState.SharedParameter{} =
+                 trained.step_state.model_state.data["b"]["kernel"]
+      end)
+    end
+  end
+
   describe "metrics" do
     test "a metric named x computes its value instead of returning batch inputs" do
       model = Axon.input("input")

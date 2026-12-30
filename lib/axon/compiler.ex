@@ -450,6 +450,9 @@ defmodule Axon.Compiler do
     end)
   end
 
+  # A tied parameter stays a reference, its source provides the type.
+  defp merge_type(_key, _template, %Axon.ModelState.SharedParameter{} = value), do: value
+
   defp merge_type(key, template, value) do
     if Nx.type(template) != Nx.type(value) do
       Logger.warning(
@@ -492,6 +495,11 @@ defmodule Axon.Compiler do
           if model_state.state == %{},
             do: state,
             else: Map.put(state, key, model_state.state)
+        end)
+        |> update_in([Access.key!(:frozen_parameters)], fn frozen ->
+          if model_state.frozen_parameters == %{},
+            do: frozen,
+            else: Map.put(frozen, key, model_state.frozen_parameters)
         end)
         |> update_in([Access.key!(:constraints)], fn constraints ->
           if model_state.constraints == %{},
