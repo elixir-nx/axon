@@ -2,10 +2,11 @@
 
 ```elixir
 Mix.install([
-  {:axon, "~> 0.7"},
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
   {:scidata, "~> 0.1.9"},
-  {:exla, "~> 0.9"},
-  {:stb_image, "~> 0.5.2"},
+  {:exla, "~> 1.0"},
+  {:stb_image, "~> 1.0", override: true},
   {:kino_vega_lite, "~>0.1.13"}
 ])
 
@@ -232,7 +233,7 @@ defmodule MetricLearning do
       model
       |> Axon.Loop.trainer(&objective_fn/4, :adam)
       |> KinoAxon.plot_losses()
-      |> Axon.Loop.run(training_data, %{}, iterations: 1000, epochs: 20, compiler: EXLA)
+      |> Axon.Loop.run(training_data, Axon.ModelState.empty(), iterations: 1000, epochs: 20, compiler: EXLA)
 
     {_init_fn, predict_fn} = Axon.build(model, mode: :train)
 

@@ -143,6 +143,149 @@ defmodule CompilerTest do
 
       assert Exception.message(exception) =~ "ambiguous"
     end
+
+    test "raises if a static dimension does not match the declared shape" do
+      model =
+        Axon.input("pixel_values", shape: {nil, 224, 224, 3})
+        |> Axon.conv(8, kernel_size: 3, name: "conv")
+
+      {init_fn, predict_fn} = Axon.build(model)
+      good = Nx.broadcast(0.0, {1, 224, 224, 3})
+      bad = Nx.broadcast(0.0, {1, 3, 224, 224})
+      params = init_fn.(good, ModelState.empty())
+
+      exception = assert_raise ArgumentError, fn -> predict_fn.(params, bad) end
+
+      assert Exception.message(exception) ==
+               "invalid input \"pixel_values\": expected shape {nil, 224, 224, 3}" <>
+                 " (nil means any size), got {1, 3, 224, 224}." <>
+                 " Dimension 1 is 3, expected 224."
+    end
+
+    test "raises if the rank does not match the declared shape" do
+      model = Axon.input("pixel_values", shape: {nil, 224, 224, 3})
+      {_, predict_fn} = Axon.build(model)
+
+      exception =
+        assert_raise ArgumentError, fn ->
+          predict_fn.(ModelState.empty(), Nx.broadcast(0.0, {224, 224, 3}))
+        end
+
+      assert Exception.message(exception) ==
+               "invalid input \"pixel_values\": expected rank 4 ({nil, 224, 224, 3})," <>
+                 " got rank 3 ({224, 224, 3})"
+    end
+
+    test "raises on a static mismatch followed by a nil dimension" do
+      model = Axon.input("x", shape: {10, nil})
+      {_, predict_fn} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/Dimension 0 is 7, expected 10/, fn ->
+        predict_fn.(ModelState.empty(), Nx.broadcast(0.0, {7, 3}))
+      end
+    end
+
+    test "accepts any size for nil dimensions" do
+      model = Axon.input("x", shape: {nil, nil, 3})
+      {_, predict_fn} = Axon.build(model)
+
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({2, 5, 3}))) == {2, 5, 3}
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({4, 9, 3}))) == {4, 9, 3}
+    end
+
+    test "does not validate inputs without a declared shape" do
+      model = Axon.input("x")
+      {_, predict_fn} = Axon.build(model)
+
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({2, 5, 3}))) == {2, 5, 3}
+    end
+
+    test "accepts a bare tensor for a single input model" do
+      model = Axon.input("x", shape: {nil, 2})
+      {_, predict_fn} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        predict_fn.(ModelState.empty(), random({1, 3}))
+      end
+
+      assert Nx.shape(predict_fn.(ModelState.empty(), random({1, 2}))) == {1, 2}
+    end
+
+    test "does not raise if an optional input is omitted" do
+      model =
+        Axon.layer(
+          fn x, _ -> if match?(%Axon.None{}, x), do: Nx.tensor(0), else: Nx.tensor(1) end,
+          [
+            Axon.optional(Axon.input("x", shape: {nil, 2}, optional: true))
+          ]
+        )
+
+      {_, predict_fn} = Axon.build(model)
+
+      assert_equal(predict_fn.(ModelState.empty(), %{}), Nx.tensor(0))
+      assert_equal(predict_fn.(ModelState.empty(), %{"x" => random({1, 2})}), Nx.tensor(1))
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        predict_fn.(ModelState.empty(), %{"x" => random({1, 3})})
+      end
+    end
+
+    test "raises naming the leaf of a container input" do
+      model = Axon.input("input_0", shape: %{foo: {nil, 1}, bar: {{nil, 2}, {nil, 3}}})
+      {_, predict_fn} = Axon.build(model)
+
+      good = %{foo: Nx.tensor([[1]]), bar: {Nx.tensor([[1, 2]]), Nx.tensor([[1, 2, 3]])}}
+      assert_equal(predict_fn.(ModelState.empty(), %{"input_0" => good}), good)
+
+      bad = %{good | bar: {Nx.tensor([[1, 2]]), Nx.tensor([[1, 2]])}}
+
+      exception =
+        assert_raise ArgumentError, fn ->
+          predict_fn.(ModelState.empty(), %{"input_0" => bad})
+        end
+
+      assert Exception.message(exception) =~ "invalid input \"input_0\" at [:bar, 1]"
+      assert Exception.message(exception) =~ "Dimension 1 is 2, expected 3"
+    end
+
+    test "raises if a container input has a different structure" do
+      model = Axon.input("input_0", shape: %{foo: {nil, 1}})
+      {_, predict_fn} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/invalid input "input_0"/, fn ->
+        predict_fn.(ModelState.empty(), %{
+          "input_0" => %{foo: Nx.tensor([[1]]), bar: Nx.tensor([[1]])}
+        })
+      end
+
+      assert_raise ArgumentError, ~r/invalid input "input_0"/, fn ->
+        predict_fn.(ModelState.empty(), %{"input_0" => {Nx.tensor([[1]])}})
+      end
+    end
+
+    test "raises if the init template does not match the declared shape" do
+      model = Axon.input("x", shape: {nil, 2}) |> Axon.dense(1)
+      {init_fn, _} = Axon.build(model)
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        init_fn.(Nx.template({1, 3}, :f32), ModelState.empty())
+      end
+    end
+
+    test "validate_inputs: false skips the check" do
+      model = Axon.input("x", shape: {nil, 2})
+      {init_fn, predict_fn} = Axon.build(model, validate_inputs: false)
+      input = random({1, 3})
+
+      assert ModelState.empty() == init_fn.(input, ModelState.empty())
+      assert_equal(predict_fn.(ModelState.empty(), input), input)
+
+      assert_equal(Axon.predict(model, ModelState.empty(), input, validate_inputs: false), input)
+
+      assert_raise ArgumentError, ~r/invalid input "x"/, fn ->
+        Axon.predict(model, ModelState.empty(), input)
+      end
+    end
   end
 
   describe "optional" do
@@ -426,6 +569,16 @@ defmodule CompilerTest do
   end
 
   describe "dense" do
+    test "a fixed seed reproduces parameters when rebuilding a model with more than 32 nodes" do
+      init = fn ->
+        model = Enum.reduce(1..32, Axon.input("input"), fn _, x -> Axon.dense(x, 2) end)
+        {init_fn, _} = Axon.build(model, seed: 0)
+        init_fn.(Nx.template({1, 2}, :f32), ModelState.empty()).data
+      end
+
+      assert_equal(init.(), init.())
+    end
+
     test "initializes in default case" do
       model = Axon.input("input_0", shape: {nil, 1}) |> Axon.dense(1, name: "dense")
 
@@ -792,7 +945,7 @@ defmodule CompilerTest do
     end
 
     test "computes forward pass with output policy" do
-      model = Axon.input("input", shape: {nil, 2}) |> Axon.embedding(1, 1, name: "embedding")
+      model = Axon.input("input", shape: {nil, 1}) |> Axon.embedding(1, 1, name: "embedding")
       policy = AMP.create_policy(output: {:bf, 16})
       mp_model = AMP.apply_policy(model, policy)
 
@@ -1251,7 +1404,7 @@ defmodule CompilerTest do
       for dropout <- @dropout_layers do
         model =
           apply(Axon, dropout, [
-            Axon.input("input", shape: {nil, 32, 32}),
+            Axon.input("input", shape: {nil, 16, 32}),
             [rate: 0.5, name: "dropout", seed: 0]
           ])
 
@@ -1388,7 +1541,7 @@ defmodule CompilerTest do
       assert Nx.type(bias) == {:f, 32}
 
       model2 =
-        Axon.input("input", shape: {nil, 3, 32, 32})
+        Axon.input("input", shape: {nil, 32, 32, 3})
         |> Axon.conv(32, name: "conv", bias_initializer: :zeros)
 
       assert {init_fn, _predict_fn} = Axon.build(model2)
@@ -1797,7 +1950,7 @@ defmodule CompilerTest do
       assert Nx.type(bias) == {:f, 32}
 
       model2 =
-        Axon.input("input", shape: {nil, 32, 32, 3})
+        Axon.input("input", shape: {nil, 2, 2, 3})
         |> Axon.conv_transpose(32, name: "conv", bias_initializer: :zeros)
 
       assert {init_fn, _predict_fn} = Axon.build(model2)
@@ -2291,7 +2444,7 @@ defmodule CompilerTest do
 
     test "initializes with custom initializers" do
       model1 =
-        Axon.input("input", shape: {nil, 3, 3, 2, 2})
+        Axon.input("input", shape: {nil, 3, 2, 2, 3})
         |> Axon.separable_conv3d(3, name: "conv", kernel_initializer: :zeros)
 
       input = random({1, 3, 2, 2, 3})
@@ -3047,7 +3200,7 @@ defmodule CompilerTest do
     end
 
     test "computes forward pass with output policy" do
-      model = Axon.input("input", shape: {nil, 2}) |> Axon.group_norm(1, name: "norm")
+      model = Axon.input("input", shape: {nil, 3}) |> Axon.group_norm(1, name: "norm")
       policy = AMP.create_policy(output: {:bf, 16})
       mp_model = AMP.apply_policy(model, policy)
 
@@ -3083,7 +3236,7 @@ defmodule CompilerTest do
     end
 
     test "computes forward pass with output policy" do
-      model = Axon.input("input_0", shape: {nil, 32}) |> Axon.flatten()
+      model = Axon.input("input_0", shape: {nil, 3}) |> Axon.flatten()
       policy = AMP.create_policy(output: {:bf, 16})
       mp_model = AMP.apply_policy(model, policy)
 
@@ -3232,6 +3385,56 @@ defmodule CompilerTest do
 
       assert {init_fn, predict_fn} = Axon.build(mp_model)
       assert Nx.type(predict_fn.(init_fn.(input, ModelState.empty()), input)) == {:bf, 16}
+    end
+  end
+
+  describe "recurrent initial state" do
+    for {layer, shape} <- [lstm: {1, 4, 2}, gru: {1, 4, 2}, conv_lstm: {1, 4, 2, 3, 3}],
+        mode <- [:inference, :train] do
+      test "#{layer} output does not depend on the batch by default in #{mode} mode" do
+        shape = unquote(Macro.escape(shape))
+        input = Axon.input("input", shape: put_elem(shape, 0, nil))
+        {output, _state} = apply(Axon, unquote(layer), [input, 3])
+
+        {init_fn, predict_fn} = Axon.build(output, mode: unquote(mode))
+
+        row = random(shape)
+        params = init_fn.(row, ModelState.empty())
+
+        predict = fn input ->
+          case predict_fn.(params, input) do
+            %{prediction: prediction} -> prediction
+            prediction -> prediction
+          end
+        end
+
+        alone = predict.(row)
+        batch = predict.(Nx.concatenate([Nx.multiply(row, -2), row, row]))
+
+        assert_all_close(batch[1..1], alone)
+        assert_all_close(batch[2..2], alone)
+      end
+    end
+
+    test "random initialization is opt-in and reproducible with a seed" do
+      input = random({3, 4, 2})
+
+      run = fn opts ->
+        {output, _state} = Axon.gru(Axon.input("input", shape: {nil, 4, 2}), 3, opts)
+        {init_fn, predict_fn} = Axon.build(output, seed: 1)
+        params = init_fn.(input, ModelState.empty())
+        {params, predict_fn.(params, input)}
+      end
+
+      {zero_params, zero} = run.([])
+      random_opts = [recurrent_initializer: :glorot_uniform, seed: 42]
+      {random_params, first} = run.(random_opts)
+      {_, second} = run.(random_opts)
+
+      assert zero_params.state == %{}
+      assert Map.values(random_params.state) == [["key"]]
+      assert_equal(first, second)
+      refute Nx.to_number(Nx.all_close(first, zero)) == 1
     end
   end
 
@@ -6305,5 +6508,319 @@ defmodule CompilerTest do
         init_fn.(random({1, 4}, type: {:f, 32}), ModelState.empty())
       end
     end
+  end
+
+  describe "init with frozen model state" do
+    @tag :capture_log
+    test "respects tensor freezes alongside a partially frozen composite parameter" do
+      weights =
+        Axon.parameter("weights", fn input -> Nx.template(Nx.shape(input), :f32) end,
+          initializer: fn shape, _, _ ->
+            %{"a" => Nx.broadcast(1.0, shape), "b" => Nx.broadcast(2.0, shape)}
+          end
+        )
+
+      bias = Axon.param("bias", {3}, initializer: :zeros)
+
+      model =
+        Axon.layer(
+          fn input, weights, bias, _ ->
+            input |> Nx.multiply(weights["a"]) |> Nx.add(weights["b"]) |> Nx.add(bias)
+          end,
+          [Axon.input("x"), weights, bias],
+          name: "mixed"
+        )
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state = init_fn.(template, ModelState.empty())
+      assert_equal(ModelState.trainable_parameters(state), state.data)
+
+      frozen = ModelState.freeze(state, &(&1 == ["mixed", "weights", "a"]))
+      reinited = init_fn.(template, frozen)
+      {_, expected} = pop_in(state.data, ["mixed", "weights", "a"])
+      assert_equal(ModelState.trainable_parameters(reinited), expected)
+
+      model = Axon.freeze(model, &(&1.name == "bias"))
+      {init_fn, _} = Axon.build(model)
+      reinited = init_fn.(template, frozen)
+      {_, expected} = pop_in(expected, ["mixed", "bias"])
+      assert_equal(ModelState.trainable_parameters(reinited), expected)
+    end
+
+    test "preserves frozen_parameters from Axon.ModelState.freeze/2" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.layer_norm(name: "norm_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{"dense_0" => ["bias", "kernel"]}
+      assert_equal(reinited.data["dense_0"], frozen.data["dense_0"])
+    end
+
+    @tag :capture_log
+    test "unions graph-level Axon.freeze/2 flags with ModelState.freeze/2" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+        |> Axon.freeze(fn %{name: name} -> name == "kernel" end)
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["dense_1" | _] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "dense_0" => ["kernel"],
+               "dense_1" => ["bias", "kernel"]
+             }
+    end
+
+    test "preserves nested frozen_parameters for block layers" do
+      block = Axon.block(fn x -> Axon.dense(x, 2, name: "inner_dense") end, name: "block_0")
+      model = block.(Axon.input("x", shape: {nil, 3}))
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+      frozen = ModelState.freeze(state0)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "block_0" => %{"inner_dense" => ["bias", "kernel"]}
+             }
+    end
+
+    test "preserves nested frozen_parameters for composite LSTM parameters" do
+      model =
+        Axon.input("x", shape: {nil, 4, 3})
+        |> Axon.lstm(2, name: "lstm_0")
+        |> Axon.container()
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 4, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["lstm_0", "bias" | _] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "lstm_0" => %{"bias" => ["bf", "bg", "bi", "bo"]}
+             }
+    end
+
+    @tag :capture_log
+    test "unions graph-frozen composite parameters with a partial ModelState freeze" do
+      model =
+        Axon.input("x", shape: {nil, 4, 3})
+        |> Axon.lstm(2, name: "lstm_0")
+        |> Axon.container()
+        |> Axon.freeze(fn %{name: name} -> name == "input_kernel" end)
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 4, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        ModelState.freeze(state0, fn
+          ["lstm_0", "bias", "bf"] -> true
+          _ -> false
+        end)
+
+      reinited = init_fn.(template, frozen)
+      trainable = ModelState.trainable_parameters(reinited)
+      trainable_bias = trainable["lstm_0"]["bias"]
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "lstm_0" => %{
+                 "bias" => ["bf"],
+                 "input_kernel" => ["wif", "wig", "wii", "wio"]
+               }
+             }
+
+      assert Map.has_key?(trainable_bias, "bg")
+      assert Map.has_key?(trainable_bias, "bi")
+      assert Map.has_key?(trainable_bias, "bo")
+      refute Map.has_key?(trainable_bias, "bf")
+      refute Map.has_key?(trainable["lstm_0"], "input_kernel")
+      assert Map.has_key?(trainable["lstm_0"], "hidden_kernel")
+    end
+
+    @tag :capture_log
+    test "graph-frozen composite parameters receive zero gradients" do
+      model =
+        Axon.input("x", shape: {nil, 4, 3})
+        |> Axon.lstm(2, name: "lstm_0")
+        |> Axon.container()
+        |> Axon.freeze(fn %{name: name} -> name == "input_kernel" end)
+
+      {init_fn, predict_fn} = Axon.build(model)
+      input = random({1, 4, 3})
+      state = init_fn.(input, ModelState.empty())
+
+      grads =
+        Nx.Defn.jit(fn inp, model_state ->
+          Nx.Defn.grad(model_state, fn state ->
+            {seq, _carry} = predict_fn.(state, %{"x" => inp})
+            Nx.sum(seq)
+          end)
+        end).(input, state)
+
+      for gate <- ["wif", "wig", "wii", "wio"] do
+        assert_equal(
+          grads.data["lstm_0"]["input_kernel"][gate],
+          Nx.broadcast(0.0, Nx.shape(state.data["lstm_0"]["input_kernel"][gate]))
+        )
+      end
+
+      refute Nx.to_number(Nx.all(Nx.equal(grads.data["lstm_0"]["hidden_kernel"]["whi"], 0.0))) ==
+               1
+    end
+
+    @tag :capture_log
+    @tag timeout: 5_000
+    test "mixed list and nested map freezes on unknown or non-map keys do not hang" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+        |> Axon.freeze(fn %{name: name} -> name == "kernel" end)
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      crafted = %{
+        state0
+        | frozen_parameters: %{
+            "dense_0" => %{
+              "kernel" => %{"nested" => ["x"]},
+              "bias" => ["bias"],
+              "missing_child" => ["bias"]
+            },
+            "dense_1" => ["kernel"],
+            "missing" => %{"bias" => ["bf"]}
+          }
+      }
+
+      task = Task.async(fn -> init_fn.(template, crafted) end)
+
+      reinited =
+        case Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill) do
+          {:ok, result} -> result
+          _ -> flunk("init_fn hung or crashed while merging mixed frozen_parameters")
+        end
+
+      assert sorted_frozen(reinited.frozen_parameters) == %{
+               "dense_0" => ["bias", "kernel"],
+               "dense_1" => ["kernel"]
+             }
+    end
+
+    test "ignores unexpected frozen parameter keys and accepts empty or plain-map init state" do
+      model =
+        Axon.input("x", shape: {nil, 3})
+        |> Axon.dense(4, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      {init_fn, _} = Axon.build(model)
+      template = Nx.template({1, 3}, :f32)
+      state0 = init_fn.(template, ModelState.empty())
+
+      frozen =
+        state0
+        |> ModelState.freeze(fn
+          ["dense_0" | _] -> true
+          _ -> false
+        end)
+        |> Map.update!(:frozen_parameters, &Map.put(&1, "missing_layer", ["kernel"]))
+
+      log =
+        capture_log(fn ->
+          reinited = init_fn.(template, frozen)
+          send(self(), {:reinited, reinited})
+        end)
+
+      assert_receive {:reinited, reinited}
+      assert sorted_frozen(reinited.frozen_parameters) == %{"dense_0" => ["bias", "kernel"]}
+      assert log =~ "unexpected key in the frozen parameters map"
+
+      empty = init_fn.(template, ModelState.empty())
+      assert empty.frozen_parameters == %{}
+
+      from_map = init_fn.(template, frozen.data)
+      assert from_map.frozen_parameters == %{}
+      assert_equal(from_map.data["dense_0"], frozen.data["dense_0"])
+    end
+  end
+
+  describe "layer state in graphs with shared nodes" do
+    test "is kept when a node is reached again after a stateful branch" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+      input = Axon.input("input", shape: {nil, 2})
+      branch = &Axon.batch_norm(&1, name: "bn")
+
+      models = [
+        Axon.add(input, branch.(input)),
+        Axon.add(branch.(input), input),
+        Axon.residual(input, branch),
+        Axon.concatenate([branch.(input), input])
+      ]
+
+      for model <- models do
+        {init_fn, predict_fn} = Axon.build(model, mode: :train)
+        assert %{state: state} = predict_fn.(init_fn.(x, ModelState.empty()), x)
+        assert %{"bn" => %{"mean" => mean}} = state
+        assert_all_close(mean, Nx.tensor([1.8, 3.6]))
+      end
+    end
+
+    test "is kept for every branch of a shared stateful node" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 6.0]])
+
+      shared =
+        Axon.input("input", shape: {nil, 2})
+        |> Axon.batch_norm(name: "shared")
+
+      model = Axon.residual(shared, &Axon.batch_norm(&1, name: "branch"))
+
+      {init_fn, predict_fn} = Axon.build(model, mode: :train)
+      assert %{state: state} = predict_fn.(init_fn.(x, ModelState.empty()), x)
+      assert Enum.sort(Map.keys(state)) == ["branch", "shared"]
+    end
+  end
+
+  defp sorted_frozen(frozen) when is_map(frozen) do
+    Map.new(frozen, fn
+      {key, names} when is_list(names) -> {key, Enum.sort(names)}
+      {key, nested} -> {key, sorted_frozen(nested)}
+    end)
   end
 end
