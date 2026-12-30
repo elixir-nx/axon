@@ -144,7 +144,7 @@ defmodule Axon.Losses do
     y_true = Nx.as_type(y_true, merged_type)
     y_pred = Nx.as_type(y_pred, merged_type)
 
-    {logits?, logits} = logits(y_pred)
+    {logits?, sigmoid?, logits} = logits(y_pred, :sigmoid)
 
     loss_before_avg =
       cond do
@@ -163,7 +163,7 @@ defmodule Axon.Losses do
 
           sigmoid_cross_entropy_from_logits(y_true, logits)
 
-        logits? ->
+        sigmoid? ->
           # This is the path Keras takes when the output is a sigmoid
           # and it seems to be the more numerically stable path in those
           # cases, so we cache logits as metadata in sigmoid and then use
@@ -314,7 +314,7 @@ defmodule Axon.Losses do
       end
 
     sparse = opts[:sparse]
-    {logits?, logits} = logits(y_pred)
+    {logits?, softmax?, logits} = logits(y_pred, :softmax)
 
     loss_before_avg =
       cond do
@@ -333,7 +333,7 @@ defmodule Axon.Losses do
 
           softmax_cross_entropy_from_logits(y_true, logits, sparse: sparse)
 
-        logits? ->
+        softmax? ->
           softmax_cross_entropy_from_logits(y_true, logits, sparse: sparse)
 
         sparse ->
@@ -1292,13 +1292,15 @@ defmodule Axon.Losses do
     end
   end
 
-  deftransformp logits(tensor) do
+  # Returns whether the tensor has cached logits, whether they
+  # come from the given activation, and the logits themselves.
+  deftransformp logits(tensor, activation) do
     case tensor do
-      %Nx.Tensor{data: %Nx.Defn.Expr{op: :metadata, args: [_, %{logits: logits}]}} ->
-        {true, logits}
+      %Nx.Tensor{data: %Nx.Defn.Expr{op: :metadata, args: [_, %{logits: logits} = metadata]}} ->
+        {true, metadata[:activation] == activation, logits}
 
       _ ->
-        {false, nil}
+        {false, false, nil}
     end
   end
 
