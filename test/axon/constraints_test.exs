@@ -203,9 +203,59 @@ defmodule Axon.ConstraintsTest do
       )
     end
 
-    test "rejects unsupported norms" do
-      assert_raise ArgumentError, ~r/expected :norm/, fn ->
+    test "delegates vector orders to Nx independently for each column" do
+      x = Nx.tensor([[3.0, 2.0], [4.0, 1.0]])
+
+      for order <- [nil, 1, 2, 3, -1, -2, :inf, :neg_inf] do
+        norms = for col <- [x[[.., 0]], x[[.., 1]]], do: Nx.LinAlg.norm(col, ord: order)
+        expected = Nx.divide(x, Nx.stack(norms))
+
+        assert_all_close(Axon.Constraints.unit_norm(norm: order).(x), expected, atol: 1.0e-5)
+      end
+    end
+
+    test "uses the nonzero count directly for order zero" do
+      assert_all_close(
+        Axon.Constraints.max_norm(norm: 0, max: 1.0).(@x),
+        Nx.tensor([[1.5, 0.0], [2.0, 1.0]])
+      )
+    end
+
+    test "leaves nonzero vectors with zero norm unchanged" do
+      x = Nx.tensor([0.0, 4.0])
+      assert_equal(Axon.Constraints.unit_norm(norm: :neg_inf).(x), x)
+    end
+
+    test "two axes select Nx matrix norms" do
+      for order <- [:frobenius, :nuclear, :inf, :neg_inf, 1, -1, 2, -2] do
+        expected = Nx.divide(@x, Nx.LinAlg.norm(@x, ord: order))
+        constraint = Axon.Constraints.unit_norm(norm: order, axes: [0, 1])
+        assert_all_close(InDefn.apply_constraint(constraint, @x), expected, atol: 1.0e-5)
+      end
+    end
+
+    test "matrix axes preserve their order across named, vectorized batches" do
+      x =
+        Nx.tensor([[[[1.0, 2.0], [0.0, 1.0]], [[3.0, 4.0], [1.0, 0.0]]]],
+          names: [:member, :row, :batch, :col]
+        )
+        |> Nx.vectorize(:member)
+
+      # Each transposed matrix's maximum column sum is the original's maximum row sum.
+      constraint = Axon.Constraints.max_norm(norm: 1, max: 1.0, axes: [-1, :row])
+      out = constraint.(x)
+      assert out.vectorized_axes == x.vectorized_axes
+      assert Nx.names(out) == Nx.names(x)
+      assert_all_close(out, Nx.divide(x, Nx.tensor([[7.0], [1.0]])), atol: 1.0e-5)
+    end
+
+    test "Nx validates orders against the selected rank" do
+      assert_raise ArgumentError, ~r/:frobenius/, fn ->
         Axon.Constraints.max_norm(norm: :frobenius).(@x)
+      end
+
+      assert_raise ArgumentError, ~r/invalid :ord/, fn ->
+        Axon.Constraints.max_norm(norm: 3, axes: [0, 1]).(@x)
       end
     end
 

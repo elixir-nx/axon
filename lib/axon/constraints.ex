@@ -23,37 +23,44 @@ defmodule Axon.Constraints do
 
   ## Norm constraints
 
-  `max_norm/1`, `unit_norm/1` and `min_max_norm/1` compute one norm per
-  vector spanning the given `:axes`, and rescale each vector as a whole,
-  keeping its direction. The default, `axes: [0]`, constrains the incoming
-  weights of every output unit of a dense kernel of shape `{in, out}`. For
+  `max_norm/1`, `unit_norm/1` and `min_max_norm/1` rescale each vector or
+  matrix selected by `:axes` as a whole, keeping its direction.
+  The default, `axes: [0]`, constrains the incoming weights of each
+  output unit of a dense kernel of shape `{in, out}`. For
   a convolution kernel in the default channels-last layout, such as
   `{height, width, in, out}`, pass `axes: [0, 1, 2]` to get one norm per
   output filter.
 
-  The norm is Euclidean (L2) unless `:norm` says otherwise. For other
-  norms, rescaling is not the same as the Euclidean projection onto the
-  norm ball.
+  Vectors and matrices with zero norm are left unchanged. For norms
+  other than L2, rescaling can differ from the Euclidean projection
+  onto the norm ball.
 
-  Zero vectors are left as zeros, as they have no direction to rescale.
   Half precision parameters are computed in `f32` and rounded back, so
   their resulting norms are only as accurate as their type allows.
 
   ## Common options
 
-    * `:axes` - axes to compute the norm over. Defaults to `[0]`.
+    * `:axes` - one axis selects a vector, two axes select a matrix in
+      row and column order, and three or more axes are flattened into a
+      vector. Each combination of the remaining axes is constrained
+      independently. Defaults to `[0]`.
 
-    * `:norm` - order of the norm: a number greater than or equal to `1`,
-      such as `1` or `2`, or `:inf` for the largest absolute value.
-      Defaults to `2`.
+    * `:norm` - passed as `:ord` to `Nx.LinAlg.norm/2`. All orders that
+      Nx supports for the selected vector or matrix are valid. Defaults
+      to `2`. For example, `norm: 1` with `axes: [0]`
+      uses the L1 norm of each column, while `norm: :nuclear` with
+      `axes: [0, 1]` uses the sum of the matrix's singular values.
+
+      Order `0` counts nonzero entries. Rescaling by the ratio of the
+      target to this count generally leaves the count unchanged. Use
+      `Axon.Pruning` to enforce sparsity.
 
     * `:eps` - lower bound for the norm used as a divisor when rescaling.
-      A vector with a smaller norm is multiplied by `target / eps`, where
-      `target` is the norm the constraint asks for, so it ends up short of
-      `target` instead of having near-zero noise amplified. `max_norm/1` and
-      `min_max_norm/1` never change a vector which already satisfies them,
-      while `unit_norm/1` also scales a unit vector when `:eps` is greater
-      than `1.0`. Defaults to `0.0`.
+      When the norm is smaller than `:eps`, the scale factor is
+      `target / eps` to limit amplification of near-zero noise.
+      `max_norm/1` and `min_max_norm/1` leave inputs that already satisfy
+      the constraint unchanged. `unit_norm/1` also scales inputs with
+      unit norm when `:eps` is greater than `1.0`. Defaults to `0.0`.
   """
   import Nx.Defn
 
@@ -62,8 +69,7 @@ defmodule Axon.Constraints do
   @doc """
   Constrains the norm of the parameter to be at most `:max`.
 
-  Vectors whose norm exceeds `:max` are rescaled to have norm
-  `:max`; all other vectors are left unchanged.
+  Only vectors and matrices whose norm exceeds `:max` are rescaled.
 
   ## Options
 
@@ -166,11 +172,10 @@ defmodule Axon.Constraints do
   @doc """
   Constrains the norm of the parameter to be between `:min` and `:max`.
 
-  Vectors whose norm lies outside `[min, max]` are rescaled toward the
-  nearest bound; all other vectors are left unchanged. `:rate` controls
-  how strictly the constraint is enforced on each application: with
-  `rate: 1.0` norms are clipped exactly, smaller rates only move the
-  vector part of the way there, and `rate: 0.0` leaves it unchanged.
+  Only vectors and matrices whose norm lies outside `[min, max]` are
+  rescaled toward the nearest bound. With `rate: 1.0` the full rescaling
+  is applied. Smaller rates blend the original and rescaled values,
+  and `rate: 0.0` leaves the input unchanged.
 
   ## Options
 
@@ -214,44 +219,57 @@ defmodule Axon.Constraints do
     Nx.as_type(x, Nx.Type.merge(Nx.type(x), {:f, 32}))
   end
 
-  # Dividing by the largest magnitude first keeps the powers in the norm from
-  # overflowing or underflowing. Nx.LinAlg.norm only takes rank 1 and 2.
-  # XLA divides by a broadcast value by multiplying by its reciprocal, which is
-  # flushed to zero near the largest finite value, so huge vectors and their
-  # scale are both shrunk before dividing.
-  defnp decompose(x, opts \\ []) do
-    scale = Nx.reduce_max(Nx.abs(x), axes: opts[:axes], keep_axes: true)
-    scale = Nx.select(scale == 0, 1, scale)
-    shrink = Nx.select(scale > @huge, 1 / @huge, 1)
-    direction = x * shrink / (scale * shrink)
-    length = vector_norm(direction, opts[:norm], opts[:axes])
+  # Order zero counts nonzero entries and does not scale with the input.
+  deftransformp decompose(x, opts) do
+    axes = Enum.map(opts[:axes] || Nx.axes(x), &Nx.axis_index(x, &1))
 
-    {direction, length, scale * length}
-  end
+    case opts[:norm] do
+      0 ->
+        count = norm(x, 0, axes)
+        {x, count, count}
 
-  deftransformp vector_norm(x, order, axes) do
-    opts = [axes: axes, keep_axes: true]
-
-    case order do
-      :inf ->
-        Nx.reduce_max(Nx.abs(x), opts)
-
-      2 ->
-        Nx.sqrt(Nx.sum(Nx.multiply(x, x), opts))
-
-      p when is_number(p) and p >= 1 ->
-        x |> Nx.abs() |> Nx.pow(p) |> Nx.sum(opts) |> Nx.pow(1 / p)
-
-      other ->
-        raise ArgumentError,
-              "expected :norm to be a number >= 1 or :inf, got: #{inspect(other)}"
+      order ->
+        {direction, scale} = normalize(x, axes: axes)
+        length = norm(direction, order, axes)
+        {direction, length, Nx.multiply(scale, length)}
     end
   end
 
+  # Keep a separate direction even when the full norm overflows.
+  # XLA divides by a broadcast value by multiplying by its reciprocal, which is
+  # flushed to zero near the largest finite value, so huge vectors and their
+  # scale are both shrunk before dividing.
+  defnp normalize(x, opts \\ []) do
+    scale = Nx.reduce_max(Nx.abs(x), axes: opts[:axes], keep_axes: true)
+    scale = Nx.select(scale == 0, 1, scale)
+    shrink = Nx.select(scale > @huge, 1 / @huge, 1)
+    {x * shrink / (scale * shrink), scale}
+  end
+
+  # Batch the independent slices so Nx sees one vector or matrix at a time.
+  # Restore singleton axes in their original positions for broadcasting.
+  defp norm(x, order, axes) do
+    shape =
+      case Enum.map(axes, &Nx.axis_size(x, &1)) do
+        [rows, cols] -> {rows, cols}
+        sizes -> {Enum.product(sizes)}
+      end
+
+    output_shape = Enum.reduce(axes, Nx.shape(x), &put_elem(&2, &1, 1))
+
+    x
+    |> Nx.transpose(axes: (Nx.axes(x) -- axes) ++ axes)
+    |> Nx.revectorize([slice: :auto], target_shape: shape)
+    |> Nx.LinAlg.norm(ord: order)
+    |> Nx.revectorize(x.vectorized_axes, target_shape: output_shape, target_names: Nx.names(x))
+  end
+
   defnp rescale(x, direction, length, norms, target, eps) do
-    length = Nx.select(length == 0, 1, length)
+    zero = length == 0
+    length = Nx.select(zero, 1, length)
     below_eps = norms < eps
     divisor = Nx.select(below_eps, eps, 1)
-    Nx.select(below_eps, x * (target / divisor), direction * (target / length))
+    scaled = Nx.select(below_eps, x * (target / divisor), direction * (target / length))
+    Nx.select(zero, x, scaled)
   end
 end
