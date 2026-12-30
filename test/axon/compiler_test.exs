@@ -3388,6 +3388,56 @@ defmodule CompilerTest do
     end
   end
 
+  describe "recurrent initial state" do
+    for {layer, shape} <- [lstm: {1, 4, 2}, gru: {1, 4, 2}, conv_lstm: {1, 4, 2, 3, 3}],
+        mode <- [:inference, :train] do
+      test "#{layer} output does not depend on the batch by default in #{mode} mode" do
+        shape = unquote(Macro.escape(shape))
+        input = Axon.input("input", shape: put_elem(shape, 0, nil))
+        {output, _state} = apply(Axon, unquote(layer), [input, 3])
+
+        {init_fn, predict_fn} = Axon.build(output, mode: unquote(mode))
+
+        row = random(shape)
+        params = init_fn.(row, ModelState.empty())
+
+        predict = fn input ->
+          case predict_fn.(params, input) do
+            %{prediction: prediction} -> prediction
+            prediction -> prediction
+          end
+        end
+
+        alone = predict.(row)
+        batch = predict.(Nx.concatenate([Nx.multiply(row, -2), row, row]))
+
+        assert_all_close(batch[1..1], alone)
+        assert_all_close(batch[2..2], alone)
+      end
+    end
+
+    test "random initialization is opt-in and reproducible with a seed" do
+      input = random({3, 4, 2})
+
+      run = fn opts ->
+        {output, _state} = Axon.gru(Axon.input("input", shape: {nil, 4, 2}), 3, opts)
+        {init_fn, predict_fn} = Axon.build(output, seed: 1)
+        params = init_fn.(input, ModelState.empty())
+        {params, predict_fn.(params, input)}
+      end
+
+      {zero_params, zero} = run.([])
+      random_opts = [recurrent_initializer: :glorot_uniform, seed: 42]
+      {random_params, first} = run.(random_opts)
+      {_, second} = run.(random_opts)
+
+      assert zero_params.state == %{}
+      assert Map.values(random_params.state) == [["key"]]
+      assert_equal(first, second)
+      refute Nx.to_number(Nx.all_close(first, zero)) == 1
+    end
+  end
+
   describe "lstm" do
     test "initializes in default case" do
       model =

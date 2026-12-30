@@ -202,8 +202,7 @@ val_data = batched.(x_val, y_val, false, val_batch_size)
 
 merge = fn forward, backward -> Nx.concatenate([forward, backward], axis: -1) end
 
-# Keras' LSTM starts from a zero state; Axon's default is a random draw.
-lstm = fn x -> Axon.lstm(x, 64, recurrent_initializer: :zeros) end
+lstm = fn x -> Axon.lstm(x, 64) end
 
 model =
   Axon.input("sequence", shape: {nil, maxlen})
