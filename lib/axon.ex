@@ -3072,20 +3072,25 @@ defmodule Axon do
 
   @doc """
   Adds a long short-term memory (LSTM) layer to the network
-  with a random initial hidden state.
+  with zero initial hidden and cell states.
 
   See `lstm/4` for more details.
 
   ## Additional options
 
-    * `:recurrent_initializer` - initializer for hidden state.
-      Defaults to `:orthogonal`.
+    * `:recurrent_initializer` - initializes the hidden and cell states.
+      Defaults to `:zeros`. A random initializer such as `:glorot_uniform`
+      draws a separate state for each example, so predictions can vary
+      with batch size and position.
+
+    * `:seed` - seed for a random `:recurrent_initializer`. Defaults
+      to the current system time.
 
   """
   @doc type: :recurrent
   def lstm(%Axon{} = x, units, opts)
       when is_integer(units) and units > 0 and is_list(opts) do
-    {recurrent_initializer, opts} = Keyword.pop(opts, :recurrent_initializer, :glorot_uniform)
+    {recurrent_initializer, opts} = Keyword.pop(opts, :recurrent_initializer, :zeros)
     {seed, opts} = Keyword.pop_lazy(opts, :seed, fn -> :erlang.system_time() end)
     c = rnn_state(x, units, :lstm, opts[:name], "c", recurrent_initializer, seed)
     h = rnn_state(x, units, :lstm, opts[:name], "h", recurrent_initializer, seed)
@@ -3292,21 +3297,26 @@ defmodule Axon do
 
   @doc """
   Adds a gated recurrent unit (GRU) layer to the network with
-  a random initial hidden state.
+  a zero initial hidden state.
 
   See `gru/4` for more details.
 
   ## Additional options
 
-    * `:recurrent_initializer` - initializer for hidden state.
-      Defaults to `:orthogonal`.
+    * `:recurrent_initializer` - initializes the hidden state.
+      Defaults to `:zeros`. A random initializer such as `:glorot_uniform`
+      draws a separate state for each example, so predictions can vary
+      with batch size and position.
+
+    * `:seed` - seed for a random `:recurrent_initializer`. Defaults
+      to the current system time.
 
   """
   @doc type: :recurrent
   def gru(%Axon{} = x, units, opts)
       when is_integer(units) and units > 0
       when is_list(opts) do
-    {recurrent_initializer, opts} = Keyword.pop(opts, :recurrent_initializer, :glorot_uniform)
+    {recurrent_initializer, opts} = Keyword.pop(opts, :recurrent_initializer, :zeros)
     {seed, opts} = Keyword.pop_lazy(opts, :seed, fn -> :erlang.system_time() end)
     h = rnn_state(x, units, :gru, opts[:name], "h", recurrent_initializer, seed)
     gru(x, {h}, units, opts)
@@ -3520,20 +3530,25 @@ defmodule Axon do
 
   @doc """
   Adds a convolutional long short-term memory (LSTM) layer to the network
-  with a random initial hidden state.
+  with zero initial hidden and cell states.
 
   See `conv_lstm/4` for more details.
 
   ## Additional options
 
-    * `:recurrent_initializer` - initializer for hidden state. Defaults
-      to `:orthogonal`.
+    * `:recurrent_initializer` - initializes the hidden and cell states.
+      Defaults to `:zeros`. A random initializer such as `:glorot_uniform`
+      draws a separate state for each example, so predictions can vary
+      with batch size and position.
+
+    * `:seed` - seed for a random `:recurrent_initializer`. Defaults
+      to the current system time.
 
   """
   @doc type: :recurrent
   def conv_lstm(%Axon{} = x, units, opts)
       when is_integer(units) and units > 0 and is_list(opts) do
-    {recurrent_initializer, opts} = Keyword.pop(opts, :recurrent_initializer, :glorot_uniform)
+    {recurrent_initializer, opts} = Keyword.pop(opts, :recurrent_initializer, :zeros)
     {seed, opts} = Keyword.pop_lazy(opts, :seed, fn -> :erlang.system_time() end)
     c = rnn_state(x, units, :conv_lstm, opts[:name], "c", recurrent_initializer, seed)
     h = rnn_state(x, units, :conv_lstm, opts[:name], "h", recurrent_initializer, seed)
@@ -3700,7 +3715,7 @@ defmodule Axon do
   end
 
   defp rnn_state(x, units, rnn_type, parent_name, state_name, initializer, seed) do
-    initializer = initializer || :glorot_uniform
+    initializer = initializer || :zeros
 
     key_state =
       param("key", fn _ -> {2} end,
