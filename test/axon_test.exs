@@ -18,7 +18,7 @@ defmodule AxonTest do
     end
 
     test "stores a named constraint as a function" do
-      assert %Axon.Parameter{constraint: f} = Axon.param("k", {1, 1}, constraint: :non_neg)
+      assert %Axon.Parameter{constraint: f} = Axon.param("k", {1, 1}, constraint: :non_negative)
       assert is_function(f, 1)
       assert Nx.to_number(f.(Nx.tensor(-1.0))) == 0.0
 

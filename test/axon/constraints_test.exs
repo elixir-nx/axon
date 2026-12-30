@@ -41,15 +41,15 @@ defmodule Axon.ConstraintsTest do
     end
   end
 
-  describe "non_neg/0" do
+  describe "non_negative/0" do
     test "clips negative entries to zero" do
       x = Nx.tensor([[-1.0, 2.0], [3.0, -4.0]])
-      assert_equal(Axon.Constraints.non_neg().(x), Nx.tensor([[0.0, 2.0], [3.0, 0.0]]))
+      assert_equal(Axon.Constraints.non_negative().(x), Nx.tensor([[0.0, 2.0], [3.0, 0.0]]))
     end
 
     test "preserves the parameter type" do
       x = Nx.tensor([[-1.0, 2.0], [3.0, -4.0]], type: {:bf, 16})
-      out = Axon.Constraints.non_neg().(x)
+      out = Axon.Constraints.non_negative().(x)
       assert Nx.type(out) == {:bf, 16}
       assert_equal(out, Nx.tensor([[0.0, 2.0], [3.0, 0.0]], type: {:bf, 16}))
     end
@@ -73,12 +73,157 @@ defmodule Axon.ConstraintsTest do
     end
   end
 
+  describe "numerical behavior" do
+    for type <- [:f16, :bf16] do
+      test "norm constraints keep the #{type} type" do
+        x = Nx.tensor([[0.5, 3.0], [0.5, 4.0]], type: unquote(type))
+
+        for constraint <- [
+              Axon.Constraints.max_norm(),
+              Axon.Constraints.unit_norm(),
+              Axon.Constraints.min_max_norm()
+            ] do
+          assert Nx.type(constraint.(x)) == Nx.type(x)
+        end
+      end
+    end
+
+    test "handles f16 vectors whose squares leave the f16 range" do
+      x = Nx.tensor([[0.0001, 300.0]], type: :f16)
+      ones = Nx.tensor([[1.0, 1.0]], type: :f16)
+
+      assert_all_close(Axon.Constraints.unit_norm().(x), ones, atol: 1.0e-3)
+
+      assert_all_close(
+        Axon.Constraints.max_norm(max: 1.0).(x),
+        Nx.tensor([[0.0001, 1.0]], type: :f16),
+        atol: 1.0e-6
+      )
+
+      assert_all_close(
+        Axon.Constraints.min_max_norm(min: 0.5, max: 1.0).(x),
+        Nx.tensor([[0.5, 1.0]], type: :f16),
+        atol: 1.0e-3
+      )
+    end
+
+    test "keeps the direction of very large and very small f32 vectors" do
+      x = Nx.tensor([[3.0e20, 3.0e-21], [4.0e20, 4.0e-21]])
+      expected = Nx.tensor([[0.6, 0.6], [0.8, 0.8]])
+
+      for norm <- [2, 3] do
+        out = Axon.Constraints.unit_norm(norm: norm).(x)
+        length = :math.pow(:math.pow(0.6, norm) + :math.pow(0.8, norm), 1 / norm)
+        assert_all_close(out, Nx.divide(expected, length), atol: 1.0e-5)
+      end
+    end
+
+    test "rescales f32 vectors close to the largest finite value" do
+      x = Nx.tensor([[9.0e37, 3.0e38], [9.0e37, 3.0e38]])
+      expected = Nx.broadcast(0.70710678, {2, 2})
+
+      for constraint <- [
+            Axon.Constraints.max_norm(max: 1.0),
+            Axon.Constraints.unit_norm(),
+            Axon.Constraints.min_max_norm(max: 1.0)
+          ] do
+        assert_all_close(constraint.(x), expected, atol: 1.0e-5)
+      end
+    end
+
+    test "leaves feasible vectors exactly as they are" do
+      x = Nx.tensor([[1.0e-8, 0.3], [2.0e-9, 0.1]])
+
+      assert_equal(Axon.Constraints.max_norm(max: 1.0).(x), x)
+      assert_equal(Axon.Constraints.min_max_norm().(x), x)
+      assert_equal(Axon.Constraints.max_norm(max: 1.0, eps: 0.5).(x), x)
+    end
+
+    test "a zero rate leaves infeasible vectors exactly as they are" do
+      x = Nx.tensor([[1.0e-8, 30.0], [2.0e-9, 0.1]])
+      assert_equal(Axon.Constraints.min_max_norm(min: 0.5, rate: 0.0).(x), x)
+    end
+
+    test "leaves zero vectors as zeros" do
+      x = Nx.tensor([[0.0], [0.0]])
+
+      assert_equal(Axon.Constraints.unit_norm().(x), x)
+      assert_equal(Axon.Constraints.min_max_norm(min: 1.0).(x), x)
+    end
+
+    test "constrains each filter of a convolution kernel" do
+      # Shape {1, 2, 1, 2}: the filters have norms 5 and 0.5
+      x = Nx.tensor([[[[3.0, 0.3]], [[4.0, 0.4]]]])
+
+      assert_all_close(
+        Axon.Constraints.max_norm(max: 1.0, axes: [0, 1, 2]).(x),
+        Nx.tensor([[[[0.6, 0.3]], [[0.8, 0.4]]]]),
+        atol: 1.0e-5
+      )
+    end
+
+    test "supports vectorized tensors" do
+      x = Nx.vectorize(Nx.tensor([[[3.0], [4.0]], [[0.3], [0.4]]]), :member)
+      out = Axon.Constraints.max_norm(max: 1.0).(x)
+
+      assert out.vectorized_axes == x.vectorized_axes
+
+      assert_all_close(
+        Nx.devectorize(out),
+        Nx.tensor([[[0.6], [0.8]], [[0.3], [0.4]]]),
+        atol: 1.0e-5
+      )
+    end
+  end
+
+  describe ":norm and :eps" do
+    test "supports the L1 and infinity norms" do
+      x = Nx.tensor([[3.0], [-4.0]])
+
+      assert_all_close(
+        Axon.Constraints.unit_norm(norm: 1).(x),
+        Nx.tensor([[3 / 7], [-4 / 7]]),
+        atol: 1.0e-6
+      )
+
+      assert_all_close(
+        Axon.Constraints.min_max_norm(min: 8.0, max: 10.0, norm: :inf).(x),
+        Nx.tensor([[6.0], [-8.0]]),
+        atol: 1.0e-5
+      )
+    end
+
+    test "eps bounds the divisor for vectors with a smaller norm" do
+      x = Nx.tensor([[0.001, 3.0], [0.0, 4.0]])
+
+      assert_all_close(
+        Axon.Constraints.unit_norm(eps: 0.01).(x),
+        Nx.tensor([[0.1, 0.6], [0.0, 0.8]]),
+        atol: 1.0e-6
+      )
+    end
+
+    test "rejects unsupported norms" do
+      assert_raise ArgumentError, ~r/expected :norm/, fn ->
+        Axon.Constraints.max_norm(norm: :frobenius).(@x)
+      end
+    end
+
+    test "options work inside defn" do
+      assert_all_close(
+        InDefn.apply_constraint(Axon.Constraints.unit_norm(norm: :inf, eps: 0.0), @x),
+        Nx.tensor([[0.75, 0.0], [1.0, 1.0]]),
+        atol: 1.0e-6
+      )
+    end
+  end
+
   describe "inside defn" do
     test "constraints are callable from defn" do
       x = Nx.tensor([[-1.0, 2.0], [3.0, -4.0]])
 
       assert_equal(
-        InDefn.apply_constraint(Axon.Constraints.non_neg(), x),
+        InDefn.apply_constraint(Axon.Constraints.non_negative(), x),
         Nx.tensor([[0.0, 2.0], [3.0, 0.0]])
       )
 

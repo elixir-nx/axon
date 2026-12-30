@@ -319,8 +319,9 @@ defmodule Axon.Loop do
   See `Polaris.Updates` for more information on building optimizers.
 
   Parameter constraints declared with the `:constraint` option of `Axon.param/3`
-  or attached with `Axon.ModelState.constrain/3` are applied after every
-  optimizer update via `Axon.ModelState.apply_constraints/1`.
+  or attached with `Axon.ModelState.constrain/3` are applied to the
+  parameters produced by every optimizer update. An update skipped by
+  built-in dynamic loss scaling leaves the parameters as they were.
 
   The step state is initialized in the types a step produces from it: the loss
   accumulator takes the type of the loss, and optimizer state which an optimizer
@@ -445,7 +446,12 @@ defmodule Axon.Loop do
       {updates, new_optimizer_state} =
         update_optimizer_fn.(gradients, optimizer_state, trainable_parameters)
 
-      updated_parameters = Polaris.Updates.apply_updates(trainable_parameters, updates)
+      # Projected before the overflow selection, so that a skipped update
+      # keeps the previous parameters exactly.
+      updated_parameters =
+        trainable_parameters
+        |> Polaris.Updates.apply_updates(updates)
+        |> constrain_parameters(model_state)
 
       {updated_parameters, new_optimizer_state} =
         select_update.(
@@ -463,10 +469,7 @@ defmodule Axon.Loop do
         |> Nx.add(batch_loss)
         |> Nx.divide(Nx.add(i, 1))
 
-      new_model_state =
-        model_state
-        |> Axon.ModelState.update(updated_parameters, updated_state)
-        |> Axon.ModelState.apply_constraints()
+      new_model_state = Axon.ModelState.update(model_state, updated_parameters, updated_state)
 
       %{
         state
@@ -529,6 +532,17 @@ defmodule Axon.Loop do
       Nx.Defn.jit(init_fn, on_conflict: :reuse),
       Nx.Defn.jit(step_fn, on_conflict: :reuse)
     }
+  end
+
+  defp constrain_parameters(parameters, %{constraints: constraints})
+       when constraints == %{},
+       do: parameters
+
+  defp constrain_parameters(parameters, model_state) do
+    model_state
+    |> Axon.ModelState.update(parameters)
+    |> Axon.ModelState.apply_constraints()
+    |> Axon.ModelState.trainable_parameters()
   end
 
   # Initialization only takes wider float types from the traced step. Any other

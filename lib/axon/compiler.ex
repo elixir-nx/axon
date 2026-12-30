@@ -300,18 +300,13 @@ defmodule Axon.Compiler do
             init_state.frozen_parameters,
             state.data
           ),
-        constraints: merge_constraints(state.constraints, init_state.constraints)
+        constraints:
+          Axon.ModelState.merge_constraints(
+            state.constraints,
+            init_state.constraints,
+            state.data
+          )
     }
-  end
-
-  defp merge_constraints(compiled, given) do
-    Map.merge(compiled, given, fn
-      _key, compiled_val, given_val when is_map(compiled_val) and is_map(given_val) ->
-        merge_constraints(compiled_val, given_val)
-
-      _key, _compiled_val, given_val ->
-        given_val
-    end)
   end
 
   # Union graph-level `frozen:` flags with `Axon.ModelState.freeze/2`.

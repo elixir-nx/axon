@@ -283,7 +283,7 @@ defmodule Axon do
 
   @type t :: %__MODULE__{}
 
-  @valid_constraints [:max_norm, :min_max_norm, :non_neg, :unit_norm]
+  @valid_constraints [:max_norm, :min_max_norm, :non_negative, :unit_norm]
 
   defstruct [
     :nodes,
@@ -615,7 +615,7 @@ defmodule Axon do
 
       param("kernel", {32, 64})
       param("kernel", fn input_shape -> {elem(input_shape, 1), 64} end)
-      param("kernel", {32, 64}, constraint: :non_neg)
+      param("kernel", {32, 64}, constraint: :non_negative)
 
   """
   @doc type: :special

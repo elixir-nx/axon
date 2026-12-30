@@ -5303,7 +5303,7 @@ defmodule CompilerTest do
     test "nests constraints of layers inside the block" do
       block =
         Axon.block(fn x ->
-          a = Axon.param("a", {1, 1}, constraint: :non_neg)
+          a = Axon.param("a", {1, 1}, constraint: :non_negative)
           Axon.layer(fn x, a, _opts -> Nx.add(x, a) end, [x, a], name: "custom_0")
         end)
 
@@ -6094,7 +6094,7 @@ defmodule CompilerTest do
 
   describe "parameters" do
     test "collects constraints into model state metadata" do
-      a = Axon.param("a", {2, 2}, constraint: :non_neg)
+      a = Axon.param("a", {2, 2}, constraint: :non_negative)
       input = Axon.input("input")
 
       model =
@@ -6132,6 +6132,44 @@ defmodule CompilerTest do
 
       assert %ModelState{constraints: %{"dense_0" => %{"kernel" => ^constraint}}} =
                init_fn.(Nx.template({1, 2}, :f32), model_state)
+    end
+
+    test "composite constraints apply leafwise and can be overridden per tensor" do
+      weights =
+        Axon.parameter("weights", fn x -> Nx.template(Nx.shape(x), :f32) end,
+          initializer: fn shape, _, _ ->
+            %{"a" => Nx.broadcast(-1.0, shape), "b" => Nx.broadcast(-1.0, shape)}
+          end,
+          constraint: :non_negative
+        )
+
+      {init_fn, _} =
+        Axon.layer(fn x, w, _ -> Nx.add(x, w["a"]) end, [Axon.input("x"), weights],
+          name: "custom"
+        )
+        |> Axon.build()
+
+      template = Nx.template({1, 2}, :f32)
+      state = init_fn.(template, ModelState.empty())
+      applied = ModelState.apply_constraints(state)
+
+      for key <- ["a", "b"] do
+        assert_equal(applied.data["custom"]["weights"][key], Nx.broadcast(0.0, {1, 2}))
+      end
+
+      override = &Nx.broadcast(5.0, Nx.shape(&1))
+      only_b = &(&1 == ["custom", "weights", "b"])
+
+      manual =
+        state.data
+        |> ModelState.new()
+        |> ModelState.constrain(only_b, override)
+
+      for given <- [ModelState.constrain(state, only_b, override), manual] do
+        applied = template |> init_fn.(given) |> ModelState.apply_constraints()
+        assert_equal(applied.data["custom"]["weights"]["a"], Nx.broadcast(0.0, {1, 2}))
+        assert_equal(applied.data["custom"]["weights"]["b"], Nx.broadcast(5.0, {1, 2}))
+      end
     end
 
     test "supports passing a template instead of a function as the shape" do

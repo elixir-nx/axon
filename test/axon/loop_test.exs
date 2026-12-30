@@ -599,7 +599,7 @@ defmodule Axon.LoopTest do
       w =
         Axon.param("w", {1, 4},
           initializer: fn shape, type -> Nx.broadcast(Nx.tensor(-1.0, type: type), shape) end,
-          constraint: :non_neg
+          constraint: :non_negative
         )
 
       model = Axon.layer(fn x, w, _opts -> Nx.multiply(x, w) end, [input, w], name: "custom")
@@ -625,7 +625,7 @@ defmodule Axon.LoopTest do
       w =
         Axon.param("w", {1, 4},
           initializer: fn shape, type -> Nx.broadcast(Nx.tensor(-1.0, type: type), shape) end,
-          constraint: :non_neg
+          constraint: :non_negative
         )
 
       model = Axon.layer(fn x, w, _opts -> Nx.multiply(x, w) end, [input, w], name: "custom")
@@ -1394,6 +1394,109 @@ defmodule Axon.LoopTest do
     end
   end
 
+  describe "constraints with train steps" do
+    test "training accepts a partially frozen LSTM, with and without constraints" do
+      {model, _} = Axon.input("x", shape: {nil, 4, 3}) |> Axon.lstm(2, name: "lstm")
+      {init_fn, _} = Axon.build(model)
+      batch = {Nx.broadcast(1.0, {1, 4, 3}), Nx.broadcast(0.0, {1, 4, 2})}
+      initial = init_fn.(elem(batch, 0), Axon.ModelState.empty())
+      frozen = Axon.ModelState.freeze(initial, &(&1 == ["lstm", "bias", "bf"]))
+
+      constrained =
+        Axon.ModelState.constrain(
+          frozen,
+          &match?(["lstm", "bias", _], &1),
+          &Nx.broadcast(7.0, Nx.shape(&1))
+        )
+
+      {init, step} = Loop.train_step(model, :mean_squared_error, :sgd)
+
+      for state <- [frozen, constrained] do
+        trained = step.(batch, init.(batch, state)).model_state
+        assert_equal(trained.data["lstm"]["bias"]["bf"], initial.data["lstm"]["bias"]["bf"])
+      end
+
+      trained = step.(batch, init.(batch, constrained)).model_state
+
+      for gate <- ["bi", "bg", "bo"] do
+        assert_equal(trained.data["lstm"]["bias"][gate], Nx.broadcast(7.0, {2}))
+      end
+    end
+
+    test "constraints run once per successful step and not on skipped updates" do
+      model =
+        Axon.input("x")
+        |> Axon.dense(1, name: "d", use_bias: false, kernel_initializer: :ones)
+
+      {init_fn, _} = Axon.build(model)
+      x = Nx.tensor([[1.0]])
+
+      start =
+        init_fn.(x, Axon.ModelState.empty())
+        |> Axon.ModelState.constrain(fn _ -> true end, &Nx.add(&1, 1))
+
+      objective = fn forward, model_state, input, target ->
+        output = forward.(model_state, input)
+        {Axon.Losses.mean_squared_error(target, output.prediction, reduction: :mean), output}
+      end
+
+      for loss <- [:mean_squared_error, objective] do
+        {init, step} = Loop.train_step(model, loss, :sgd, loss_scale: :dynamic)
+        state = init.({x, x}, start)
+        assert_equal(state.model_state.data["d"]["kernel"], x)
+
+        state = step.({x, x}, state)
+        assert_equal(state.model_state.data["d"]["kernel"], Nx.tensor([[2.0]]))
+
+        skipped = step.({x, Nx.tensor([[:nan]])}, state)
+        assert_equal(skipped.model_state.data, state.model_state.data)
+
+        state = step.({x, Nx.tensor([[2.0]])}, skipped)
+        assert_equal(state.model_state.data["d"]["kernel"], Nx.tensor([[3.0]]))
+      end
+    end
+
+    test "a strict run keeps the parameter type when a constraint returns a wider one" do
+      model = Axon.input("x") |> Axon.dense(1, name: "d", use_bias: false)
+      {init_fn, _} = Axon.build(model)
+      x = Nx.tensor([[1.0]])
+
+      model_state =
+        init_fn.(x, Axon.ModelState.empty())
+        |> Axon.ModelState.constrain(fn _ -> true end, &Nx.as_type(&1, :f64))
+
+      state =
+        model
+        |> Loop.trainer(:mean_squared_error, :adam, loss_scale: :dynamic, log: 0)
+        |> Loop.run([{x, x}, {x, x}], model_state)
+
+      assert Nx.type(state.step_state.model_state.data["d"]["kernel"]) == {:f, 32}
+    end
+
+    test "constraints of layers inside blocks are applied" do
+      block =
+        Axon.block(fn x ->
+          w =
+            Axon.param("w", {1, 1},
+              constraint: :non_negative,
+              initializer: fn shape, type ->
+                Nx.broadcast(Nx.tensor(-1.0, type: type), shape)
+              end
+            )
+
+          Axon.layer(fn x, w, _ -> Nx.multiply(x, w) end, [x, w], name: "inner")
+        end)
+
+      {init, step} =
+        Loop.train_step(block.(Axon.input("x")), :mean_squared_error, :sgd)
+
+      batch = {Nx.tensor([[1.0]]), Nx.tensor([[-1.0]])}
+      state = step.(batch, init.(batch, Axon.ModelState.empty()))
+
+      assert_equal(state.model_state.data["block_0"]["inner"]["w"], Nx.tensor([[0.0]]))
+    end
+  end
+
   describe "trainer" do
     test "returns clear error on bad inputs" do
       model = Axon.input("input")
@@ -2050,7 +2153,7 @@ defmodule Axon.LoopTest do
         Axon.ModelState.constrain(
           step_state.model_state,
           &match?(["dense_0", "kernel"], &1),
-          Axon.Constraints.non_neg()
+          Axon.Constraints.non_negative()
         )
 
       negative = Nx.broadcast(-1.0, {1, 2})
