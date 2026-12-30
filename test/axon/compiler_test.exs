@@ -5300,6 +5300,22 @@ defmodule CompilerTest do
   end
 
   describe "block" do
+    test "nests constraints of layers inside the block" do
+      block =
+        Axon.block(fn x ->
+          a = Axon.param("a", {1, 1}, constraint: :non_negative)
+          Axon.layer(fn x, a, _opts -> Nx.add(x, a) end, [x, a], name: "custom_0")
+        end)
+
+      model = block.(Axon.input("features"))
+      {init_fn, _} = Axon.build(model)
+
+      assert %ModelState{constraints: %{"block_0" => %{"custom_0" => %{"a" => f}}}} =
+               init_fn.(Nx.template({1, 1}, :f32), ModelState.empty())
+
+      assert is_function(f, 1)
+    end
+
     test "initializes correctly with single dense layer, used once" do
       block = Axon.block(&Axon.dense(&1, 32))
       model = block.(Axon.input("features"))
@@ -6077,6 +6093,85 @@ defmodule CompilerTest do
   end
 
   describe "parameters" do
+    test "collects constraints into model state metadata" do
+      a = Axon.param("a", {2, 2}, constraint: :non_negative)
+      input = Axon.input("input")
+
+      model =
+        Axon.layer(fn x, a, _opts -> Nx.add(x, a) end, [input, a], name: "custom")
+
+      {init_fn, _} = Axon.build(model)
+
+      assert %ModelState{constraints: %{"custom" => %{"a" => f}}} =
+               init_fn.(Nx.template({1, 2}, :f32), ModelState.empty())
+
+      assert is_function(f, 1)
+    end
+
+    test "has no constraints when none are declared" do
+      a = Axon.param("a", {2, 2})
+      input = Axon.input("input")
+
+      model =
+        Axon.layer(fn x, a, _opts -> Nx.add(x, a) end, [input, a], name: "custom")
+
+      {init_fn, _} = Axon.build(model)
+
+      assert %ModelState{constraints: %{}} =
+               init_fn.(Nx.template({1, 2}, :f32), ModelState.empty())
+    end
+
+    test "preserves constraints of the initial model state" do
+      model = Axon.input("input", shape: {nil, 2}) |> Axon.dense(4, name: "dense_0")
+      {init_fn, _} = Axon.build(model)
+      constraint = Axon.Constraints.max_norm(max: 1.0)
+
+      model_state =
+        init_fn.(Nx.template({1, 2}, :f32), ModelState.empty())
+        |> ModelState.constrain(&match?(["dense_0", "kernel"], &1), constraint)
+
+      assert %ModelState{constraints: %{"dense_0" => %{"kernel" => ^constraint}}} =
+               init_fn.(Nx.template({1, 2}, :f32), model_state)
+    end
+
+    test "composite constraints apply leafwise and can be overridden per tensor" do
+      weights =
+        Axon.parameter("weights", fn x -> Nx.template(Nx.shape(x), :f32) end,
+          initializer: fn shape, _, _ ->
+            %{"a" => Nx.broadcast(-1.0, shape), "b" => Nx.broadcast(-1.0, shape)}
+          end,
+          constraint: :non_negative
+        )
+
+      {init_fn, _} =
+        Axon.layer(fn x, w, _ -> Nx.add(x, w["a"]) end, [Axon.input("x"), weights],
+          name: "custom"
+        )
+        |> Axon.build()
+
+      template = Nx.template({1, 2}, :f32)
+      state = init_fn.(template, ModelState.empty())
+      applied = ModelState.apply_constraints(state)
+
+      for key <- ["a", "b"] do
+        assert_equal(applied.data["custom"]["weights"][key], Nx.broadcast(0.0, {1, 2}))
+      end
+
+      override = &Nx.broadcast(5.0, Nx.shape(&1))
+      only_b = &(&1 == ["custom", "weights", "b"])
+
+      manual =
+        state.data
+        |> ModelState.new()
+        |> ModelState.constrain(only_b, override)
+
+      for given <- [ModelState.constrain(state, only_b, override), manual] do
+        applied = template |> init_fn.(given) |> ModelState.apply_constraints()
+        assert_equal(applied.data["custom"]["weights"]["a"], Nx.broadcast(0.0, {1, 2}))
+        assert_equal(applied.data["custom"]["weights"]["b"], Nx.broadcast(5.0, {1, 2}))
+      end
+    end
+
     test "supports passing a template instead of a function as the shape" do
       a = Axon.param("a", {1, 1})
       input = Axon.input("input")

@@ -7,8 +7,14 @@
 * Inputs are checked against the `:shape` declared in `Axon.input/2`. A wrong rank or a wrong fixed dimension raises an `ArgumentError` that names the input. `nil` dimensions still accept any size, so a fixed size such as `{nil, 224, 224, 3}` now raises for other spatial sizes. Opt out with `validate_inputs: false` on `Axon.build/2`, `Axon.Loop.trainer/4` and `Axon.Loop.train_step/4`.
 * `Axon.lstm`, `Axon.gru` and `Axon.conv_lstm` initialize recurrent states to zero by default, so predictions no longer depend on the batch size or on the position of an example in the batch. Outputs and training results change for models that used the default. To keep the previous behavior, pass `recurrent_initializer: :glorot_uniform`. Otherwise, reinitializing from an older model state may warn about unused random keys and discard them.
 
+### Enhancements
+
+* Add parameter constraints (`Axon.Constraints`: `max_norm`, `min_max_norm`, `non_negative` and `unit_norm`), applied after each optimizer update through the `:constraint` option of `Axon.param/3` or `Axon.ModelState.constrain/3`
+
 ### Bug Fixes
 
+* A parameter declared as frozen inside `Axon.block` stays frozen
+* `Axon.Loop.train_step/4` accepts a model state with tied parameters
 * Layer state such as batch norm statistics is no longer lost when a node is reached again after a stateful branch, as in `Axon.residual/4`
 * Use the resolved layer names for seeded parameter initialization. Node enumeration order no longer changes the random keys assigned to layers in large models. Initial values can change when the previous node order did not match the layer names.
 * `binary_cross_entropy` on `softmax` predictions and `categorical_cross_entropy` on `sigmoid` predictions give the same loss inside and outside `defn`

@@ -67,7 +67,8 @@ defmodule Axon.Compiler do
         to_model_funs(
           id,
           nodes,
-          {%{}, %{}, %{}, %{parameters: %{}, state: %{}, frozen_parameters: %{}, key_data: []}},
+          {%{}, %{}, %{},
+           %{parameters: %{}, state: %{}, frozen_parameters: %{}, key_data: [], constraints: %{}}},
           config
         )
       end)
@@ -163,7 +164,8 @@ defmodule Axon.Compiler do
               data: init_params,
               parameters: parameters,
               state: %{},
-              frozen_parameters: %{}
+              frozen_parameters: %{},
+              constraints: %{}
             }
         end
 
@@ -296,6 +298,12 @@ defmodule Axon.Compiler do
           merge_frozen_parameters(
             state.frozen_parameters,
             init_state.frozen_parameters,
+            state.data
+          ),
+        constraints:
+          Axon.ModelState.merge_constraints(
+            state.constraints,
+            init_state.constraints,
             state.data
           )
     }
@@ -442,6 +450,9 @@ defmodule Axon.Compiler do
     end)
   end
 
+  # A tied parameter stays a reference, its source provides the type.
+  defp merge_type(_key, _template, %Axon.ModelState.SharedParameter{} = value), do: value
+
   defp merge_type(key, template, value) do
     if Nx.type(template) != Nx.type(value) do
       Logger.warning(
@@ -458,13 +469,15 @@ defmodule Axon.Compiler do
   defp normalize_blocks(params, %{
          state: meta_state,
          parameters: meta_params,
-         frozen_parameters: frozen
+         frozen_parameters: frozen,
+         constraints: constraints
        }) do
     model_state = %Axon.ModelState{
       data: %{},
       state: meta_state,
       parameters: meta_params,
-      frozen_parameters: frozen
+      frozen_parameters: frozen,
+      constraints: constraints
     }
 
     # Blocks are kinda hacky and produce a model state,
@@ -482,6 +495,16 @@ defmodule Axon.Compiler do
           if model_state.state == %{},
             do: state,
             else: Map.put(state, key, model_state.state)
+        end)
+        |> update_in([Access.key!(:frozen_parameters)], fn frozen ->
+          if model_state.frozen_parameters == %{},
+            do: frozen,
+            else: Map.put(frozen, key, model_state.frozen_parameters)
+        end)
+        |> update_in([Access.key!(:constraints)], fn constraints ->
+          if model_state.constraints == %{},
+            do: constraints,
+            else: Map.put(constraints, key, model_state.constraints)
         end)
         |> update_in([Access.key!(:data)], fn state ->
           Map.put(state, key, model_state.data)
@@ -1022,15 +1045,29 @@ defmodule Axon.Compiler do
     # Get parameter metadata for the layer
     model_state_meta =
       Enum.reduce(layer_params, model_state_meta, fn
-        %{kind: :parameter, frozen: frozen?, name: param_name}, acc ->
+        %{kind: :parameter, frozen: frozen?, name: param_name, constraint: constraint}, acc ->
           meta =
             Map.update!(acc, :parameters, fn layer_meta ->
               Map.update(layer_meta, name, [param_name], &[param_name | &1])
             end)
 
-          if frozen? do
-            Map.update!(meta, :frozen_parameters, fn layer_meta ->
-              Map.update(layer_meta, name, [param_name], &[param_name | &1])
+          meta =
+            if frozen? do
+              Map.update!(meta, :frozen_parameters, fn layer_meta ->
+                Map.update(layer_meta, name, [param_name], &[param_name | &1])
+              end)
+            else
+              meta
+            end
+
+          if constraint do
+            Map.update!(meta, :constraints, fn layer_meta ->
+              Map.update(
+                layer_meta,
+                name,
+                %{param_name => constraint},
+                &Map.put(&1, param_name, constraint)
+              )
             end)
           else
             meta

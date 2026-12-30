@@ -12,9 +12,9 @@ defmodule Axon.ModelState do
 
   @derive {
     Nx.Container,
-    keep: [:parameters, :state, :frozen_parameters], containers: [:data]
+    keep: [:parameters, :state, :frozen_parameters, :constraints], containers: [:data]
   }
-  defstruct [:data, :parameters, :state, :frozen_parameters]
+  defstruct [:data, :parameters, :state, :frozen_parameters, constraints: %{}]
 
   alias __MODULE__
 
@@ -134,6 +134,80 @@ defmodule Axon.ModelState do
   end
 
   @doc """
+  Constrains parameters in the given model state using the given mask.
+
+  The mask is an arity 1 function which takes the access path to the
+  leaf parameter and returns `true` if `constraint` should be applied
+  to it or `false` otherwise. `constraint` is an arity 1 function which
+  receives a parameter tensor and returns the projected tensor, such as
+  the functions in `Axon.Constraints`:
+
+      Axon.ModelState.constrain(
+        model_state,
+        &match?([_, "kernel"], &1),
+        Axon.Constraints.max_norm(max: 2.0)
+      )
+
+  Constraining a parameter again replaces its previous constraint.
+
+  `Axon.Loop.train_step/4` applies constraints to the parameters produced
+  by every optimizer update, and `apply_constraints/1` applies them to a
+  model state directly. Only trainable, non-frozen parameters are
+  constrained.
+
+  Constraints are stored as functions in the model state metadata, so
+  they are serialized along with the model state and can only be
+  deserialized when the module defining the constraint is available.
+  """
+  deftransform constrain(
+                 %ModelState{data: data, constraints: constraints} = model_state,
+                 mask,
+                 constraint
+               )
+               when is_function(mask, 1) and is_function(constraint, 1) do
+    constraints =
+      data
+      |> get_paths()
+      |> Enum.filter(mask)
+      |> Enum.reduce(constraints, &put_constraint(&2, data, &1, constraint))
+
+    %{model_state | constraints: constraints}
+  end
+
+  @doc """
+  Applies the constraints in the given model state to its
+  trainable parameters.
+
+  A constraint on a composite parameter, such as one initialized as a
+  map, applies to each of its tensors separately. Constrained parameters
+  keep their type. Parameters without a constraint, frozen parameters,
+  tied and quantized parameters, and state are left untouched.
+  """
+  deftransform apply_constraints(%ModelState{constraints: constraints} = model_state)
+               when constraints == %{},
+               do: model_state
+
+  deftransform apply_constraints(%ModelState{data: data, constraints: constraints} = model_state) do
+    trainable = trainable_parameters(model_state)
+    %{model_state | data: constrain_tree(data, trainable, constraints)}
+  end
+
+  # A constraint on a composite parameter covers its whole subtree. It is
+  # expanded over the data before narrower constraints are merged into it, so
+  # that siblings keep it.
+  @doc false
+  def merge_constraints(constraints, overrides, data) do
+    Map.merge(constraints, overrides, fn
+      key, current, override when is_map(override) ->
+        nested = Map.fetch!(data, key)
+        merge_constraints(expand_constraint(current, nested), override, nested)
+
+      _key, _current, override ->
+        override
+    end)
+  end
+
+  @doc """
   Returns the trainable parameters in the given model state.
   """
   deftransform trainable_parameters(%ModelState{
@@ -142,8 +216,8 @@ defmodule Axon.ModelState do
                  frozen_parameters: frozen
                }) do
     parameters
-    |> align_parameter_access(data)
-    |> tree_diff(align_parameter_access(frozen || %{}, data))
+    |> expand_access(data)
+    |> tree_diff(expand_access(frozen || %{}, data))
     |> then(&tree_get(data, &1))
   end
 
@@ -198,7 +272,8 @@ defmodule Axon.ModelState do
       data: data,
       parameters: transform_to_parameters(data),
       state: %{},
-      frozen_parameters: %{}
+      frozen_parameters: %{},
+      constraints: %{}
     }
   end
 
@@ -250,7 +325,7 @@ defmodule Axon.ModelState do
     end)
   end
 
-  defp transform_to_parameters(%Nx.Tensor{}), do: nil
+  defp transform_to_parameters(struct) when is_struct(struct), do: nil
 
   defp transform_to_parameters(map) when is_map(map) do
     map
@@ -276,11 +351,50 @@ defmodule Axon.ModelState do
 
   defp traverse(%Axon.Quantization.QTensor{}, acc), do: [Enum.reverse(acc)]
 
+  defp traverse(%Axon.ModelState.SharedParameter{}, _acc), do: []
+
   defp traverse(map, acc) do
     Enum.flat_map(map, fn {k, value} ->
       traverse(value, [k | acc])
     end)
   end
+
+  defp put_constraint(constraints, _data, [key], fun), do: Map.put(constraints, key, fun)
+
+  defp put_constraint(constraints, data, [key | rest], fun) do
+    nested = Map.fetch!(data, key)
+    inner = constraints |> Map.get(key, %{}) |> expand_constraint(nested)
+    Map.put(constraints, key, put_constraint(inner, nested, rest, fun))
+  end
+
+  defp expand_constraint(fun, data) when is_function(fun, 1),
+    do: Map.new(data, fn {key, _} -> {key, fun} end)
+
+  defp expand_constraint(constraints, _data), do: constraints
+
+  # `trainable` is the subset of `data` which may be changed.
+  defp constrain_tree(data, trainable, constraints) do
+    Enum.reduce(constraints, data, fn {key, constraint}, acc ->
+      case trainable do
+        %{^key => nested} -> Map.update!(acc, key, &constrain_value(&1, nested, constraint))
+        %{} -> acc
+      end
+    end)
+  end
+
+  defp constrain_value(tensor, %Nx.Tensor{}, fun) when is_function(fun, 1),
+    do: tensor |> fun.() |> Nx.as_type(Nx.type(tensor))
+
+  defp constrain_value(data, %{} = trainable, constraint) when not is_struct(trainable) do
+    constraints =
+      if is_function(constraint, 1),
+        do: expand_constraint(constraint, trainable),
+        else: constraint
+
+    constrain_tree(data, trainable, constraints)
+  end
+
+  defp constrain_value(data, _trainable, _constraint), do: data
 
   defp nested_put(acc, [key], value) do
     Map.update(acc, key, [value], fn values -> [value | values] end)
@@ -313,8 +427,7 @@ defmodule Axon.ModelState do
           # Skip shared parameters - they reference another parameter
           acc
 
-        # An expanded composite parameter can have a tensor sibling at this level.
-        %{^key => val} when is_struct(val) and value == [] ->
+        %{^key => val} when value == [] and (is_struct(val) or not is_map(val)) ->
           Map.put(acc, key, val)
 
         %{^key => val} ->
@@ -327,52 +440,26 @@ defmodule Axon.ModelState do
     end)
   end
 
-  # Graph metadata stores composite parameters as name lists, while
-  # `freeze/2` nests maps down to leaf tensors. Align both trees to the
-  # data shape so `tree_diff/2` can subtract partial composite freezes.
-  defp align_parameter_access(access, data) when is_map(access) and is_map(data) do
-    if is_struct(data) do
-      access
-    else
-      Map.new(access, fn {key, value} ->
-        {key, align_parameter_access(value, Map.get(data, key))}
-      end)
+  # Parameter metadata comes as name lists (graphs), nested maps down to
+  # leaf names (`freeze/2`) or `nil` leaves (`new/1`). Expand them against the
+  # data into maps with `[]` at every tensor so `tree_diff/2` can subtract any
+  # of them from another.
+  defp expand_access(names, %{} = data) when is_list(names) and not is_struct(data) do
+    expand_access(Map.new(names, &{&1, nil}), data)
+  end
+
+  defp expand_access(access, %{} = data) when is_map(access) and not is_struct(data) do
+    for {key, value} <- access, Map.has_key?(data, key), into: %{} do
+      {key, expand_access(value, Map.fetch!(data, key))}
     end
   end
 
-  defp align_parameter_access(names, data) when is_list(names) do
-    if composite_data?(data) do
-      Map.new(names, fn name ->
-        {name, freeze_all_access(Map.get(data, name))}
-      end)
-    else
-      names
-    end
-  end
+  defp expand_access(_access, data), do: expand_all(data)
 
-  defp align_parameter_access(access, _data), do: access
+  defp expand_all(%{} = data) when not is_struct(data),
+    do: Map.new(data, fn {key, value} -> {key, expand_all(value)} end)
 
-  defp freeze_all_access(%{} = data) when not is_struct(data) do
-    if composite_data?(data) do
-      Map.new(data, fn {key, value} -> {key, freeze_all_access(value)} end)
-    else
-      Map.keys(data)
-    end
-  end
-
-  defp freeze_all_access(_data), do: []
-
-  defp composite_data?(%{} = data) when not is_struct(data) do
-    Enum.any?(Map.values(data), &composite_value?/1)
-  end
-
-  defp composite_data?(_), do: false
-
-  defp composite_value?(%Nx.Tensor{}), do: false
-  defp composite_value?(%Axon.Quantization.QTensor{}), do: false
-  defp composite_value?(%Axon.ModelState.SharedParameter{}), do: false
-  defp composite_value?(%{} = nested) when not is_struct(nested), do: true
-  defp composite_value?(_), do: false
+  defp expand_all(_leaf), do: []
 
   defp tree_diff(lhs, rhs) do
     Enum.reduce(lhs, %{}, fn {key, val_lhs}, acc ->
