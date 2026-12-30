@@ -232,6 +232,26 @@ defmodule Axon.LossScaleTest do
       assert_equal(final_counter, Nx.tensor(0))
     end
 
+    test "a NaN in a nested gradient reduces the scale and resets the counter" do
+      {init, _, unscale} = dynamic(init_scale: 8, period: 2)
+      {_, state} = unscale.(%{w: Nx.tensor([1.0])}, init.())
+      gradients = %{a: Nx.tensor(1.0), b: %{w: Nx.tensor([1.0, :nan])}}
+      {_, state} = unscale.(gradients, state)
+
+      assert_equal(state.loss_scale, Nx.tensor(4.0))
+      assert_equal(state.counter, Nx.tensor(0))
+    end
+
+    test "all vectorized axes contribute to one scale decision" do
+      {init, _, unscale} = dynamic(init_scale: 8, period: 2)
+      grad = Nx.tensor([[8.0, 16.0], [24.0, :nan]]) |> Nx.vectorize([:group, :member])
+      {unscaled, state} = unscale.(%{w: grad}, init.())
+
+      assert unscaled.w.vectorized_axes == [group: 2, member: 2]
+      assert Nx.to_number(state.loss_scale) == 4.0
+      assert Nx.to_number(state.counter) == 0
+    end
+
     test "adjust function reduces loss scale on non finite" do
       init_scale = Nx.tensor(10)
       period = 5
