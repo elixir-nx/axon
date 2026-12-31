@@ -1,8 +1,8 @@
 # Based on https://machinelearningmastery.com/text-generation-lstm-recurrent-neural-networks-python-keras/
 Mix.install([
-  {:axon, path: "/Users/sean/projects/axon"},
-  {:nx, "~> 0.7"},
-  {:exla, "~> 0.7"},
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
+  {:exla, "~> 1.0"},
   {:req, "~> 0.3.3"}
 ])
 
@@ -95,7 +95,7 @@ defmodule TextGenerator do
 
     IO.puts("Total batches: #{Enum.count(train_data)}")
 
-    params =
+    %Axon.Loop.State{step_state: %{model_state: params}} =
       model
       |> Axon.Loop.trainer(:categorical_cross_entropy, Polaris.Optimizers.adam(learning_rate: 0.001))
       |> Axon.Loop.run(Stream.zip(train_data, train_labels), %{}, epochs: 20, compiler: EXLA)

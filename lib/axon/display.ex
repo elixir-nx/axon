@@ -220,9 +220,11 @@ defmodule Axon.Display do
 
   defp render_output_shape(%Nx.Tensor{} = template) do
     type = type_str(Nx.type(template))
-    shape = shape_string(Nx.shape(template))
+    shape = shape_string(Nx.shape(template), Nx.names(template))
     "#{type}#{shape}"
   end
+
+  defp render_output_shape(%Axon.None{}), do: "none"
 
   defp render_output_shape(shapes) when is_tuple(shapes) do
     shapes
@@ -230,6 +232,21 @@ defmodule Axon.Display do
     |> Enum.map(&render_output_shape(&1))
     |> Enum.join(", ")
   end
+
+  defp render_output_shape(%{} = shapes) do
+    rendered =
+      shapes
+      |> Enum.sort()
+      |> Enum.map_join(", ", &render_output_entry/1)
+
+    "%{#{rendered}}"
+  end
+
+  defp render_output_entry({key, shape}) when is_atom(key),
+    do: "#{key}: #{render_output_shape(shape)}"
+
+  defp render_output_entry({key, shape}),
+    do: "#{inspect(key)} => #{render_output_shape(shape)}"
 
   defp type_str({type, size}), do: "#{Atom.to_string(type)}#{size}"
 
@@ -259,19 +276,31 @@ defmodule Axon.Display do
       %Parameter{name: name, template: %Nx.Tensor{} = template} ->
         type = Nx.type(template)
         shape = Nx.shape(template)
-        "#{name}: #{type_str(type)}#{shape_string(shape)}"
+        "#{name}: #{type_str(type)}#{shape_string(shape, Nx.names(template))}"
 
       %Parameter{name: name, template: shape_fn} when is_function(shape_fn) ->
-        shape = Nx.shape(apply(shape_fn, input_shapes))
-        "#{name}: #{type_str(type)}#{shape_string(shape)}"
+        template = apply(shape_fn, input_shapes)
+        "#{name}: #{type_str(type)}#{template_shape_string(template)}"
     end)
     |> Enum.join("\n")
   end
 
+  defp template_shape_string(%Nx.Tensor{} = template),
+    do: shape_string(Nx.shape(template), Nx.names(template))
+
+  defp template_shape_string(shape) when is_tuple(shape), do: shape_string(shape)
+
   defp shape_string(shape) do
+    shape_string(shape, List.duplicate(nil, tuple_size(shape)))
+  end
+
+  defp shape_string(shape, names) do
     shape
     |> Tuple.to_list()
-    |> Enum.map(fn n -> "[#{n}]" end)
+    |> Enum.zip_with(names, fn
+      n, nil -> "[#{n}]"
+      n, name -> "[#{name}: #{n}]"
+    end)
     |> Enum.join("")
   end
 
@@ -376,11 +405,17 @@ defmodule Axon.Display do
 
   defp expand_output_shape(%Nx.Tensor{} = tensor), do: Nx.shape(tensor)
 
+  defp expand_output_shape(%Axon.None{}), do: :none
+
   defp expand_output_shape(shapes) when is_tuple(shapes) do
     shapes
     |> Tuple.to_list()
     |> Enum.map(&expand_output_shape/1)
     |> List.to_tuple()
+  end
+
+  defp expand_output_shape(%{} = shapes) do
+    Map.new(shapes, fn {key, shape} -> {key, expand_output_shape(shape)} end)
   end
 
   defp generate_mermaid_node_entry(%{id: id, op: :input, name: name, shape: shape}) do

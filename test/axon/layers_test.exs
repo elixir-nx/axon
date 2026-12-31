@@ -427,6 +427,115 @@ defmodule Axon.LayersTest do
       )
     end
 
+    test "grouped matches independent transposed convolutions per group" do
+      # 4 input channels, 6 output channels, 2 groups. Each group convolves
+      # 2 input channels with its own {3, 2, 2, 2} slice of the kernel.
+      input = random({1, 4, 8, 8})
+      kernel = random({6, 2, 3, 3})
+      bias = Nx.tensor(0.0)
+
+      actual =
+        Axon.Layers.conv_transpose(input, kernel, bias,
+          channels: :first,
+          feature_group_size: 2
+        )
+
+      expected =
+        [0, 1]
+        |> Enum.map(fn group ->
+          group_input = Nx.slice_along_axis(input, group * 2, 2, axis: 1)
+          group_kernel = Nx.slice_along_axis(kernel, group * 3, 3, axis: 0)
+
+          Axon.Layers.conv_transpose(group_input, group_kernel, bias, channels: :first)
+        end)
+        |> Nx.concatenate(axis: 1)
+
+      assert_all_close(actual, expected)
+    end
+
+    test "grouped with strides and padding matches independent transposed convolutions" do
+      input = random({1, 4, 6, 6})
+      kernel = random({4, 2, 2, 2})
+      bias = Nx.tensor(0.0)
+
+      opts = [channels: :first, strides: [2, 1], padding: :same]
+
+      actual =
+        Axon.Layers.conv_transpose(input, kernel, bias, [feature_group_size: 2] ++ opts)
+
+      expected =
+        [0, 1]
+        |> Enum.map(fn group ->
+          group_input = Nx.slice_along_axis(input, group * 2, 2, axis: 1)
+          group_kernel = Nx.slice_along_axis(kernel, group * 2, 2, axis: 0)
+
+          Axon.Layers.conv_transpose(group_input, group_kernel, bias, opts)
+        end)
+        |> Nx.concatenate(axis: 1)
+
+      assert_all_close(actual, expected)
+    end
+
+    test "feature_group_size equal to input channels is a depthwise transposed conv" do
+      input = random({1, 3, 5, 5})
+      kernel = random({3, 1, 2, 2})
+      bias = Nx.tensor(0.0)
+
+      actual =
+        Axon.Layers.conv_transpose(input, kernel, bias,
+          channels: :first,
+          feature_group_size: 3
+        )
+
+      expected =
+        [0, 1, 2]
+        |> Enum.map(fn channel ->
+          group_input = Nx.slice_along_axis(input, channel, 1, axis: 1)
+          group_kernel = Nx.slice_along_axis(kernel, channel, 1, axis: 0)
+
+          Axon.Layers.conv_transpose(group_input, group_kernel, bias, channels: :first)
+        end)
+        |> Nx.concatenate(axis: 1)
+
+      assert_all_close(actual, expected)
+    end
+
+    test "grouped channels first same as channels last" do
+      input = random({1, 4, 8, 8})
+      t_input = Nx.transpose(input, axes: [0, 2, 3, 1])
+      kernel = random({6, 2, 3, 3})
+      t_kernel = Nx.transpose(kernel, axes: [2, 3, 1, 0])
+      bias = Nx.tensor(0.0)
+
+      first =
+        Axon.Layers.conv_transpose(input, kernel, bias,
+          channels: :first,
+          feature_group_size: 2
+        )
+
+      last =
+        Axon.Layers.conv_transpose(t_input, t_kernel, bias,
+          channels: :last,
+          feature_group_size: 2
+        )
+
+      assert_all_close(first, Nx.transpose(last, axes: [0, 3, 1, 2]))
+    end
+
+    test "feature_group_size of 1 matches the default" do
+      input = random({1, 2, 6, 6})
+      kernel = random({4, 2, 3, 3})
+      bias = Nx.tensor(0.0)
+
+      assert_equal(
+        Axon.Layers.conv_transpose(input, kernel, bias, channels: :first),
+        Axon.Layers.conv_transpose(input, kernel, bias,
+          channels: :first,
+          feature_group_size: 1
+        )
+      )
+    end
+
     test "raises on input rank less than 3" do
       inp = Nx.iota({1, 1})
       kernel = Nx.iota({2, 1, 1})
@@ -1155,6 +1264,51 @@ defmodule Axon.LayersTest do
   end
 
   describe "dynamic_unroll" do
+    test "an empty sequence or an empty batch gives an empty output" do
+      gru = fn batch ->
+        {Nx.broadcast(1.5, {batch, 8}),
+         %{
+           "wir" => Nx.iota({2, 8}, type: {:f, 32}),
+           "wiz" => Nx.iota({2, 8}, type: {:f, 32}),
+           "win" => Nx.iota({2, 8}, type: {:f, 32})
+         },
+         %{
+           "whr" => Nx.iota({8, 8}, type: {:f, 32}),
+           "whz" => Nx.iota({8, 8}, type: {:f, 32}),
+           "whn" => Nx.iota({8, 8}, type: {:f, 32})
+         },
+         %{
+           "br" => Nx.iota({}, type: {:f, 32}),
+           "bz" => Nx.iota({}, type: {:f, 32}),
+           "bin" => Nx.iota({}, type: {:f, 32}),
+           "bhn" => Nx.iota({}, type: {:f, 32})
+         }}
+      end
+
+      for {input_shape, batch} <- [{{2, 0, 2}, 2}, {{0, 4, 2}, 0}],
+          unroll <- [&Axon.Layers.static_unroll/7, &Axon.Layers.dynamic_unroll/7] do
+        {carry, input_kernel, hidden_kernel, bias} = gru.(batch)
+        input = Nx.broadcast(0.0, input_shape)
+
+        {output, {new_carry}} =
+          unroll.(
+            &Axon.Layers.gru_cell/6,
+            input,
+            {carry},
+            Nx.tensor(0),
+            input_kernel,
+            hidden_kernel,
+            bias
+          )
+
+        assert Nx.shape(output) == {batch, elem(input_shape, 1), 8}
+        # no step is taken, or there are no rows, so the carry is unchanged
+        assert_equal(new_carry, carry)
+        assert Nx.type(new_carry) == {:f, 32}
+        assert Nx.type(output) == {:f, 32}
+      end
+    end
+
     test "computes carry and output identical to static_unroll" do
       input = Nx.iota({2, 4, 2}, type: {:f, 32})
       carry = {Nx.iota({2, 8}, type: {:f, 32})}
@@ -1591,6 +1745,165 @@ defmodule Axon.LayersTest do
         grad_dynamic_bias_carry(input, carry, input_kernel, hidden_kernel, bias, cell_fn)
       )
     end
+
+    # Recurrent-kernel grads used to disagree: older Nx chained while
+    # body VJPs in forward time order. Nx #1785 applies them last-to-first,
+    # so a plain while is enough. These tests lock that in.
+    defn grad_static_recurrent(input, carry, input_kernel, hidden_kernel, bias, cell_fn) do
+      grad(hidden_kernel, fn x ->
+        {output, _} =
+          Axon.Layers.static_unroll(cell_fn, input, carry, Nx.tensor(0), input_kernel, x, bias)
+
+        Nx.sum(Nx.sin(output))
+      end)
+    end
+
+    defn grad_dynamic_recurrent(input, carry, input_kernel, hidden_kernel, bias, cell_fn) do
+      grad(hidden_kernel, fn x ->
+        {output, _} =
+          Axon.Layers.dynamic_unroll(cell_fn, input, carry, Nx.tensor(0), input_kernel, x, bias)
+
+        Nx.sum(Nx.sin(output))
+      end)
+    end
+
+    defn dynamic_recurrent_loss(input, carry, input_kernel, hidden_kernel, bias, cell_fn) do
+      {output, _} =
+        Axon.Layers.dynamic_unroll(
+          cell_fn,
+          input,
+          carry,
+          Nx.tensor(0),
+          input_kernel,
+          hidden_kernel,
+          bias
+        )
+
+      Nx.sum(Nx.sin(output))
+    end
+
+    defp gru_params do
+      key = Nx.Random.key(42)
+      {input, key} = Nx.Random.normal(key, shape: {2, 6, 3})
+      {c, key} = Nx.Random.normal(key, shape: {2, 4})
+
+      {kernels, key} =
+        Enum.map_reduce(~w(wir wiz win), key, fn name, key ->
+          {t, key} = Nx.Random.normal(key, shape: {3, 4})
+          {{name, t}, key}
+        end)
+
+      {hidden, key} =
+        Enum.map_reduce(~w(whr whz whn), key, fn name, key ->
+          {t, key} = Nx.Random.normal(key, shape: {4, 4})
+          {{name, t}, key}
+        end)
+
+      {bias, _key} =
+        Enum.map_reduce(~w(br bz bin bhn), key, fn name, key ->
+          {t, key} = Nx.Random.normal(key, shape: {4})
+          {{name, t}, key}
+        end)
+
+      {input, {c}, Map.new(kernels), Map.new(hidden), Map.new(bias)}
+    end
+
+    test "computes recurrent kernel gradient identical to static unroll for GRU" do
+      {input, carry, input_kernel, hidden_kernel, bias} = gru_params()
+      cell_fn = &Axon.Layers.gru_cell/6
+
+      assert_all_close(
+        grad_static_recurrent(input, carry, input_kernel, hidden_kernel, bias, cell_fn),
+        grad_dynamic_recurrent(input, carry, input_kernel, hidden_kernel, bias, cell_fn),
+        atol: 1.0e-5
+      )
+    end
+
+    test "computes recurrent kernel gradient identical to static unroll for LSTM" do
+      key = Nx.Random.key(7)
+      {input, key} = Nx.Random.normal(key, shape: {2, 6, 3})
+      {c, key} = Nx.Random.normal(key, shape: {2, 4})
+      {h, key} = Nx.Random.normal(key, shape: {2, 4})
+
+      {input_kernel, key} =
+        Enum.map_reduce(~w(wii wif wig wio), key, fn name, key ->
+          {t, key} = Nx.Random.normal(key, shape: {3, 4})
+          {{name, t}, key}
+        end)
+
+      {hidden_kernel, key} =
+        Enum.map_reduce(~w(whi whf whg who), key, fn name, key ->
+          {t, key} = Nx.Random.normal(key, shape: {4, 4})
+          {{name, t}, key}
+        end)
+
+      {bias, _key} =
+        Enum.map_reduce(~w(bi bf bg bo), key, fn name, key ->
+          {t, key} = Nx.Random.normal(key, shape: {4})
+          {{name, t}, key}
+        end)
+
+      input_kernel = Map.new(input_kernel)
+      hidden_kernel = Map.new(hidden_kernel)
+      bias = Map.new(bias)
+      cell_fn = &Axon.Layers.lstm_cell/6
+
+      assert_all_close(
+        grad_static_recurrent(input, {c, h}, input_kernel, hidden_kernel, bias, cell_fn),
+        grad_dynamic_recurrent(input, {c, h}, input_kernel, hidden_kernel, bias, cell_fn),
+        atol: 1.0e-5
+      )
+    end
+
+    test "recurrent kernel gradient matches central finite differences" do
+      {input, carry, input_kernel, hidden_kernel, bias} = gru_params()
+      cell_fn = &Axon.Layers.gru_cell/6
+
+      analytic =
+        grad_dynamic_recurrent(input, carry, input_kernel, hidden_kernel, bias, cell_fn)
+
+      eps = 1.0e-3
+
+      bump = fn delta ->
+        whn = hidden_kernel["whn"]
+        value = Nx.add(whn[0][0], delta)
+        bumped = Nx.indexed_put(whn, Nx.tensor([[0, 0]]), Nx.reshape(value, {1}))
+        Map.put(hidden_kernel, "whn", bumped)
+      end
+
+      up = dynamic_recurrent_loss(input, carry, input_kernel, bump.(eps), bias, cell_fn)
+      down = dynamic_recurrent_loss(input, carry, input_kernel, bump.(-eps), bias, cell_fn)
+      numerical = Nx.divide(Nx.subtract(up, down), 2 * eps)
+
+      assert_all_close(analytic["whn"][0][0], numerical, atol: 1.0e-3)
+    end
+
+    test "preserves the input type through the loop" do
+      input = Nx.iota({2, 4, 2}, type: {:f, 64})
+      carry = {Nx.iota({2, 8}, type: {:f, 64})}
+
+      input_kernel =
+        Map.new(~w(wir wiz win), &{&1, Nx.iota({2, 8}, type: {:f, 64})})
+
+      hidden_kernel =
+        Map.new(~w(whr whz whn), &{&1, Nx.iota({8, 8}, type: {:f, 64})})
+
+      bias =
+        Map.new(~w(br bz bin bhn), &{&1, Nx.iota({}, type: {:f, 64})})
+
+      {output, _} =
+        Axon.Layers.dynamic_unroll(
+          &Axon.Layers.gru_cell/6,
+          input,
+          carry,
+          Nx.tensor(0),
+          input_kernel,
+          hidden_kernel,
+          bias
+        )
+
+      assert Nx.type(output) == {:f, 64}
+    end
   end
 
   describe "group_norm" do
@@ -1840,6 +2153,44 @@ defmodule Axon.LayersTest do
       k = Nx.tensor([[[[1.0, 0.0], [0.0, 1.0]]]])
       v = Nx.tensor([[[[10.0, 20.0], [30.0, 40.0]]]])
       {q, k, v}
+    end
+
+    test "exposes the original inputs and static options to block overrides" do
+      {q, k, v} = ref_qkv()
+      mask = Nx.tensor([[1, 0], [1, 1]])
+      opts = [axes: :bhsd, mask: :tensor, scale: 0.5]
+
+      expr =
+        debug_expr_apply(
+          fn q, k, v, mask ->
+            Axon.Layers.scaled_dot_product_attention(q, k, v, mask, opts)
+          end,
+          [q, k, v, mask]
+        )
+
+      assert %Nx.Defn.Expr{
+               op: :block,
+               args: [%Axon.Layers.ScaledDotProductAttention{opts: ^opts}, inputs, _, _]
+             } = expr.data
+
+      assert [q, k, v, mask, {}] = inputs
+      assert Enum.map([q, k, v, mask], & &1.data.args) == [[0], [1], [2], [3]]
+    end
+
+    test "propagates gradients through the default attention block" do
+      q = Nx.tensor([[[[0.0]]]])
+      k = Nx.tensor([[[[0.0], [2.0]]]])
+      v = Nx.tensor([[[[1.0], [3.0]]]])
+
+      # At q = 0 both keys have equal probability.
+      {dq, dk, dv} =
+        grad({q, k, v}, fn {q, k, v} ->
+          Nx.sum(Axon.Layers.scaled_dot_product_attention(q, k, v, axes: :bhsd))
+        end)
+
+      assert_all_close(dq, Nx.tensor([[[[1.0]]]]))
+      assert_all_close(dk, Nx.tensor([[[[0.0], [0.0]]]]))
+      assert_all_close(dv, Nx.tensor([[[[0.5], [0.5]]]]))
     end
 
     test "BHSD layout matches PyTorch reference" do
