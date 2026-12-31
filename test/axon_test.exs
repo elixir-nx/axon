@@ -1748,6 +1748,123 @@ defmodule AxonTest do
       # With ones kernel: [1,2] dot ones(2,4) = [3,3,3,3], relu keeps it positive
       assert Nx.shape(result) == {1, 4}
     end
+
+    test "combines separate calls and separate captures without collapsing them" do
+      model = Axon.input("x") |> Axon.relu()
+      f = Axon.capture(model)
+      g = Axon.capture(model)
+      a = Axon.input("a")
+      b = Axon.input("b")
+      inputs = %{"a" => Nx.tensor([[2.0]]), "b" => Nx.tensor([[5.0]])}
+
+      for combined <- [Axon.add(f.(a), f.(b)), Axon.add(f.(a), g.(b))] do
+        assert combined |> Axon.get_inputs() |> Map.keys() |> Enum.sort() == ["a", "b"]
+        assert predict_capture(combined, inputs) == Nx.tensor([[7.0]])
+      end
+    end
+
+    test "nests calls" do
+      f = Axon.input("x") |> ones_dense() |> Axon.capture()
+      nested = f.(f.(f.(Axon.input("a"))))
+
+      # A cycle would make predict run away, so check the structure first
+      assert map_size(nested.nodes) == 4
+
+      assert predict_capture(nested, %{"a" => Nx.tensor([[2.0]])}) == Nx.tensor([[5.0]])
+    end
+
+    test "accepts replacements that overlap the captured graph" do
+      x = Axon.input("x")
+      model = Axon.relu(x)
+      abs = Axon.nx(x, &Nx.abs/1)
+      f = Axon.capture(model)
+      input = Nx.tensor([[-2.0]])
+
+      assert predict_capture(f.(x), input) == Nx.tensor([[0.0]])
+      assert predict_capture(f.(abs), input) == Nx.tensor([[2.0]])
+      assert predict_capture(Axon.add(model, f.(abs)), input) == Nx.tensor([[2.0]])
+      assert predict_capture(f.(model), input) == Nx.tensor([[0.0]])
+    end
+
+    test "rewires multiple inputs simultaneously" do
+      a = Axon.input("a")
+      b = Axon.input("b")
+      f = a |> Axon.subtract(b) |> Axon.capture()
+      inputs = %{"a" => Nx.tensor([[2.0]]), "b" => Nx.tensor([[5.0]])}
+
+      swapped = f.(%{"a" => b, "b" => a})
+      assert predict_capture(swapped, inputs) == Nx.tensor([[3.0]])
+
+      dependent = f.(%{"a" => a, "b" => Axon.add(a, a)})
+      assert predict_capture(dependent, Map.take(inputs, ["a"])) == Nx.tensor([[-2.0]])
+    end
+
+    test "returns the replacement when an input is the output" do
+      x = Axon.input("x")
+      replacement = Axon.input("a") |> Axon.relu()
+      input = %{"a" => Nx.tensor([[-1.0, 3.0]])}
+
+      for captured <- [Axon.capture(x), Axon.capture(Axon.relu(x), to: "x")] do
+        assert predict_capture(captured.(replacement), input) == Nx.tensor([[0.0, 3.0]])
+      end
+    end
+
+    test "replaces every input node that has the same name" do
+      model = Axon.add(Axon.input("x"), Axon.input("x"))
+      captured = Axon.capture(model).(Axon.input("a"))
+
+      assert Map.keys(Axon.get_inputs(captured)) == ["a"]
+    end
+
+    test "preserves shared subgraphs within each copy" do
+      shared = Axon.input("x") |> ones_dense()
+      f = shared |> Axon.add(Axon.relu(shared)) |> Axon.capture()
+      model = Axon.add(f.(Axon.input("a")), f.(Axon.input("b")))
+
+      assert Axon.get_op_counts(model)[:dense] == 2
+      assert param_names(model, ["a", "b"]) == ["dense_0", "dense_1"]
+    end
+
+    test "keeps parameter names for a single call" do
+      model = Axon.input("x") |> ones_dense() |> ones_dense()
+      captured = Axon.capture(model).(Axon.input("a"))
+
+      assert param_names(captured, ["a"]) == param_names(model, ["x"])
+    end
+
+    test "shares parameters of explicitly named layers and blocks across copies" do
+      block = Axon.block(&ones_dense/1)
+      inputs = %{"a" => Nx.tensor([[2.0]]), "b" => Nx.tensor([[5.0]])}
+
+      for {layer, name} <- [{&ones_dense(&1, name: "enc"), "enc"}, {block, "block_0"}] do
+        f = Axon.input("x") |> layer.() |> Axon.capture()
+        model = Axon.add(f.(Axon.input("a")), f.(Axon.input("b")))
+
+        assert param_names(model, ["a", "b"]) == [name]
+        assert predict_capture(model, inputs) == Nx.tensor([[9.0]])
+      end
+    end
+
+    test "names layers of a call made inside a namespace" do
+      f = Axon.input("x") |> ones_dense(name: "enc") |> Axon.capture()
+      a = Axon.input("a")
+      b = Axon.input("b")
+      left = Axon.namespace("left", fn -> f.(a) end)
+      right = Axon.namespace("right", fn -> f.(b) end)
+
+      assert param_names(Axon.add(left, right), ["a", "b"]) == ["left.enc", "right.enc"]
+    end
+  end
+
+  defp ones_dense(input, opts \\ []) do
+    Axon.dense(input, 1, [kernel_initializer: :ones, bias_initializer: :ones] ++ opts)
+  end
+
+  defp param_names(model, inputs) do
+    {init_fn, _} = Axon.build(model)
+    templates = Map.new(inputs, &{&1, Nx.template({1, 1}, :f32)})
+    state = init_fn.(templates, Axon.ModelState.empty())
+    state.data |> Map.keys() |> Enum.sort()
   end
 
   defp predict_capture(model, input) do

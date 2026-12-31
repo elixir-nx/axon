@@ -4793,6 +4793,16 @@ defmodule Axon do
       # Only head_a; head_b and the container are gone
       Axon.capture(model, to: "head_a")
 
+  ## Reuse and parameters
+
+  Each call returns an independent copy of the captured layers, so results
+  of several calls can be combined or nested. Parameters follow the usual
+  naming rules: automatically named layers get their own parameters in each
+  copy, explicitly named layers keep their name and therefore share
+  parameters, and `block/2` layers stay shared. Wrap a call in `namespace/2`
+  to give a copy its own explicit names. Layer names are resolved on the
+  final graph, so automatic names can differ from those in the captured model.
+
   Layer names can be discovered using `Axon.properties/1`:
 
       Axon.properties(model) |> Map.keys()
@@ -4833,10 +4843,15 @@ defmodule Axon do
           axon
       end
 
-    input_name_to_id = get_input_name_to_id_map(truncated)
+    %Axon{output: output_id, nodes: nodes} = truncated
+    {reachable, _} = traverse_nodes(output_id, nodes, [], MapSet.new())
+    {inputs, layers} = Enum.split_with(reachable, &(&1.op == :input))
+    inputs = Enum.map(inputs, fn %{id: id, name: name_fn} -> {id, name_fn.(:input, %{})} end)
+    input_names = inputs |> Enum.map(fn {_id, name} -> name end) |> Enum.uniq()
 
     fn new_inputs ->
-      rewire_inputs(truncated, input_name_to_id, new_inputs)
+      new_inputs_map = validate_capture_inputs(new_inputs, input_names)
+      clone_onto(output_id, inputs, layers, new_inputs_map)
     end
   end
 
@@ -4866,27 +4881,17 @@ defmodule Axon do
     end
   end
 
-  defp get_input_name_to_id_map(%Axon{output: id, nodes: nodes}) do
-    {inorder_nodes, _} = traverse_nodes(id, nodes, [], MapSet.new())
-
-    inorder_nodes
-    |> Enum.filter(fn %Axon.Node{op: op} -> op == :input end)
-    |> Map.new(fn %Axon.Node{id: id, name: name_fn} ->
-      {name_fn.(:input, %{}), id}
-    end)
-  end
-
-  defp rewire_inputs(%Axon{output: output_id, nodes: nodes}, input_name_to_id, new_inputs) do
+  defp validate_capture_inputs(new_inputs, input_names) do
     new_inputs_map =
       case new_inputs do
         %Axon{} = single_input ->
-          if map_size(input_name_to_id) != 1 do
+          if length(input_names) != 1 do
             raise ArgumentError,
-                  "model has #{map_size(input_name_to_id)} inputs, expected a map " <>
-                    "with keys: #{inspect(Map.keys(input_name_to_id))}"
+                  "model has #{length(input_names)} inputs, expected a map " <>
+                    "with keys: #{inspect(input_names)}"
           end
 
-          {input_name, _} = Enum.fetch!(input_name_to_id, 0)
+          [input_name] = input_names
           %{input_name => single_input}
 
         %{} = inputs_map ->
@@ -4899,11 +4904,10 @@ defmodule Axon do
       end
 
     # Validate all expected inputs are provided
-    expected_names = Map.keys(input_name_to_id)
     provided_names = Map.keys(new_inputs_map)
 
-    missing = expected_names -- provided_names
-    extra = provided_names -- expected_names
+    missing = input_names -- provided_names
+    extra = provided_names -- input_names
 
     if missing != [] do
       raise ArgumentError, "missing inputs: #{inspect(missing)}"
@@ -4913,32 +4917,36 @@ defmodule Axon do
       raise ArgumentError, "unexpected inputs: #{inspect(extra)}"
     end
 
+    new_inputs_map
+  end
+
+  # Captured layers are cloned under fresh IDs so they can never collide with
+  # the replacement graphs, which are left untouched.
+  defp clone_onto(output_id, inputs, layers, new_inputs_map) do
+    input_ids =
+      Map.new(inputs, fn {id, name} ->
+        %Axon{output: new_id} = Map.fetch!(new_inputs_map, name)
+        {id, new_id}
+      end)
+
     id_mapping =
-      Map.new(input_name_to_id, fn {name, old_id} ->
-        {old_id, new_inputs_map[name]}
+      Enum.reduce(layers, input_ids, fn %{id: id}, acc ->
+        Map.put(acc, id, System.unique_integer([:positive, :monotonic]))
+      end)
+
+    clones =
+      Map.new(layers, fn node ->
+        id = Map.fetch!(id_mapping, node.id)
+        parents = Enum.map(node.parent, &Map.fetch!(id_mapping, &1))
+        {id, %{node | id: id, parent: parents}}
       end)
 
     merged_nodes =
-      Enum.reduce(new_inputs_map, nodes, fn {_k, %Axon{nodes: new_nodes}}, acc_nodes ->
-        Map.merge(new_nodes, acc_nodes)
+      Enum.reduce(new_inputs_map, clones, fn {_name, %Axon{nodes: new_nodes}}, acc ->
+        Map.merge(acc, new_nodes)
       end)
 
-    merged_nodes = Map.drop(merged_nodes, Map.values(input_name_to_id))
-
-    updated_nodes =
-      Map.new(merged_nodes, fn {node_id, node} ->
-        updated_parents =
-          Enum.map(node.parent, fn parent_id ->
-            case Map.fetch(id_mapping, parent_id) do
-              {:ok, %Axon{output: new_output_id}} -> new_output_id
-              :error -> parent_id
-            end
-          end)
-
-        {node_id, %{node | parent: updated_parents}}
-      end)
-
-    %Axon{output: output_id, nodes: updated_nodes}
+    %Axon{output: Map.fetch!(id_mapping, output_id), nodes: merged_nodes}
   end
 
   @doc """
