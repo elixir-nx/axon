@@ -335,6 +335,45 @@ defmodule Axon.LoopTest do
       refute Map.has_key?(state, :gradients)
     end
 
+    for {before_resume, after_resume} <- [{false, true}, {true, false}, {true, true}, {false, false}] do
+      test "resumes a serialized checkpoint with keep_gradients? changing from #{before_resume} to #{after_resume}" do
+        model =
+          Axon.input("input")
+          |> Axon.dense(1, name: "dense", use_bias: false, kernel_initializer: :ones)
+
+        trainer = fn keep? ->
+          Loop.trainer(model, :mean_squared_error, Polaris.Optimizers.sgd(learning_rate: 0.1),
+            keep_gradients?: keep?,
+            log: 0
+          )
+        end
+
+        batch = gradients_batch()
+
+        checkpoint =
+          trainer.(unquote(before_resume))
+          |> Loop.run([batch])
+          |> Loop.serialize_state()
+          |> Loop.deserialize_state()
+
+        # Two batches exercise reuse of the strictly compiled step.
+        result =
+          trainer.(unquote(after_resume))
+          |> Loop.from_state(checkpoint)
+          |> Loop.run([batch, batch])
+
+        state = result.step_state
+        assert_equal(state.i, Nx.tensor(3))
+        assert_all_close(state.model_state.data["dense"]["kernel"], Nx.tensor([[0.125]]))
+
+        if unquote(after_resume) do
+          assert_all_close(state.gradients["dense"]["kernel"], Nx.tensor([[1.25]]))
+        else
+          refute Map.has_key?(state, :gradients)
+        end
+      end
+    end
+
     test "train_step/4 returns the gradients the optimizer received" do
       model = gradients_model()
       {x, y} = batch = gradients_batch()
