@@ -1112,7 +1112,12 @@ defmodule Axon.LoopTest do
           |> Loop.from_state(checkpoint)
           |> Loop.handle_event(:started, fn state ->
             if unquote(after_resume) do
-              expected = if unquote(before_resume), do: 5.0, else: 0.0
+              expected =
+                if unquote(before_resume) do
+                  5.0
+                else
+                  0.0
+                end
 
               assert_all_close(
                 state.step_state.gradients["dense"]["kernel"],

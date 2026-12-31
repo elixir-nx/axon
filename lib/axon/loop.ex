@@ -506,9 +506,11 @@ defmodule Axon.Loop do
           loss_scale_state: new_loss_scale_state
       }
 
-      if keep_gradients?,
-        do: Map.put(next, :gradients, gradients),
-        else: Map.delete(next, :gradients)
+      if keep_gradients? do
+        Map.put(next, :gradients, gradients)
+      else
+        Map.delete(next, :gradients)
+      end
     end
 
     init_fn = fn
@@ -543,9 +545,11 @@ defmodule Axon.Loop do
         next = step_body.({inp, tar}, state, candidate)
         state = widen_like(%{state | y_pred: zeros_like(next.y_pred)}, next)
 
-        if keep_gradients?,
-          do: Map.put(state, :gradients, zeros_like(next.gradients)),
-          else: state
+        if keep_gradients? do
+          Map.put(state, :gradients, zeros_like(next.gradients))
+        else
+          state
+        end
 
       data, state ->
         raise_bad_training_inputs!(data, state)
