@@ -1328,43 +1328,26 @@ defmodule Axon.LoopTest do
     end
 
     test "trainer/4 with keep_gradients? works with donate_state?: true" do
-      model = donation_model()
-      data = donation_data()
-      init_state = donation_init_state(model, data, seed: 661)
+      # With w = 1 and gradient 5w, both momentum steps are exact in f32.
+      # This keeps backend rounding differences out of the donation check.
+      model =
+        Axon.input("input")
+        |> Axon.dense(1, name: "dense", use_bias: false, kernel_initializer: :ones)
 
-      run = fn donate? ->
-        ExUnit.CaptureIO.capture_io(fn ->
-          result =
-            model
-            |> Axon.Loop.trainer(
-              :mean_squared_error,
-              Polaris.Optimizers.adam(learning_rate: 0.01),
-              keep_gradients?: true
-            )
-            |> Axon.Loop.run(data, Nx.backend_copy(init_state),
-              epochs: 2,
-              donate_state?: donate?
-            )
+      optimizer = Polaris.Optimizers.sgd(learning_rate: 0.125, momentum: 0.5)
+      loop = Loop.trainer(model, :mean_squared_error, optimizer, keep_gradients?: true, log: 0)
+      batch = gradients_batch()
 
-          send(self(), {:result, result})
-        end)
+      for donate? <- [false, true] do
+        result = Loop.run(loop, [batch, batch], Axon.ModelState.empty(), donate_state?: donate?)
+        state = result.step_state
 
-        assert_receive {:result, result}
-        result
+        # First step gives w = 3/8. The second gradient is 15/8 and the
+        # momentum update gives w = 3/8 - (5/2 + 15/8) / 8 = -11/64.
+        assert_equal(state.gradients["dense"]["kernel"], Nx.tensor([[1.875]]))
+        assert_equal(state.model_state.data["dense"]["kernel"], Nx.tensor([[-0.171875]]))
+        assert map_leaves(state, &Nx.donatable?/1) |> Enum.uniq() == [false]
       end
-
-      donating = run.(true)
-      not_donating = run.(false)
-
-      assert_donation_equal(donating.step_state.model_state, not_donating.step_state.model_state)
-      # The seeded Torchx run differs by up to 3.6e-6 relative in gradients.
-      assert_donation_equal(
-        donating.step_state.gradients,
-        not_donating.step_state.gradients,
-        1.0e-5
-      )
-
-      assert map_leaves(donating.step_state, &Nx.donatable?/1) |> Enum.uniq() == [false]
     end
   end
 
@@ -2859,8 +2842,8 @@ defmodule Axon.LoopTest do
       end
     end
 
-    defp donation_init_state(model, data, opts \\ []) do
-      {init_fn, _} = Axon.build(model, opts)
+    defp donation_init_state(model, data) do
+      {init_fn, _} = Axon.build(model)
       [{xs, _} | _] = data
       Nx.Defn.jit_apply(init_fn, [xs, Axon.ModelState.empty()])
     end
@@ -2922,14 +2905,12 @@ defmodule Axon.LoopTest do
 
       donated = run.(true)
       kept = run.(false)
-      assert_donation_equal(donated, kept)
-    end
 
-    defp assert_donation_equal(donated, kept, rtol \\ 1.0e-6) do
-      # Buffer donation changes float32 rounding on Torchx.
+      # Buffer donation changes float32 rounding on Torchx (differences of
+      # about 6.0e-8 in a seeded run), so only that backend gets a tolerance.
       case Nx.default_backend() do
         {Torchx.Backend, _} ->
-          assert assert_all_close(donated, kept, atol: 1.0e-6, rtol: rtol)
+          assert assert_all_close(donated, kept, atol: 1.0e-6, rtol: 1.0e-6)
 
         _ ->
           assert_equal(donated, kept)
