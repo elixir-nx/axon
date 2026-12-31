@@ -64,6 +64,51 @@ defmodule Axon.Shape do
   defp is_dim(_), do: false
 
   @doc """
+  Returns `true` if the given input shape is a plain tensor shape,
+  that is a tuple of dimension sizes, as opposed to a container of
+  shapes.
+
+  ## Examples
+
+      iex> Axon.Shape.tensor_shape?({nil, 32})
+      true
+
+      iex> Axon.Shape.tensor_shape?({})
+      true
+
+      iex> Axon.Shape.tensor_shape?({{nil, 32}, {nil, 8}})
+      false
+
+      iex> Axon.Shape.tensor_shape?({nil, {2, 3}})
+      false
+
+      iex> Axon.Shape.tensor_shape?(%{a: {nil, 32}})
+      false
+  """
+  def tensor_shape?(shape) when is_tuple(shape) do
+    Enum.all?(Tuple.to_list(shape), &is_dim/1)
+  end
+
+  def tensor_shape?(_shape), do: false
+
+  @doc false
+  def validate_axis_names!(names) do
+    unless is_list(names) and Enum.all?(names, &is_atom/1) do
+      raise ArgumentError,
+            "invalid axis names #{inspect(names)}, names must be a list of atoms or nil"
+    end
+
+    named = Enum.reject(names, &is_nil/1)
+
+    if Enum.uniq(named) != named do
+      raise ArgumentError,
+            "duplicate axis names in #{inspect(names)}, non-nil names must be unique"
+    end
+
+    names
+  end
+
+  @doc """
   Determines if two shapes are compatible. Shapes are compatible
   if they are equal, or if all non-nil dimensions are equal.
 

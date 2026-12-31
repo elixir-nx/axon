@@ -636,12 +636,16 @@ defmodule Axon.Compiler do
            op: :input,
            hooks: hooks,
            name: name_fn,
-           opts: [shape: input_shape, optional: optional?]
+           opts: input_opts
          },
          nodes,
          {cache, op_counts, block_cache, model_state_meta},
          %{mode: mode, print_values: print_values, validate_inputs?: validate_inputs?}
        ) do
+    optional? = Keyword.fetch!(input_opts, :optional)
+    input_shape = Keyword.fetch!(input_opts, :shape)
+    # Use Keyword.get so models built before :names existed still compile
+    names = Keyword.get(input_opts, :names)
     name = name_fn.(:input, op_counts)
     op_counts = Map.update(op_counts, :input, 1, fn x -> x + 1 end)
     all_inputs = get_all_inputs(nodes)
@@ -650,6 +654,8 @@ defmodule Axon.Compiler do
       value = get_input(all_inputs, inputs, name, optional?)
 
       if validate_inputs?, do: validate_input_shape!(name, value, input_shape)
+
+      value = rename_input(value, name, names)
 
       res =
         value
@@ -664,6 +670,8 @@ defmodule Axon.Compiler do
       input = get_input(all_inputs, template, name, optional?)
 
       if validate_inputs?, do: validate_input_shape!(name, input, input_shape)
+
+      input = rename_input(input, name, names)
 
       {Nx.to_template(input), {%{}, result_cache}}
     end
@@ -1241,6 +1249,45 @@ defmodule Axon.Compiler do
       name_fn.(:input, %{})
     end)
     |> Enum.uniq()
+  end
+
+  defp rename_input(value, _name, nil), do: value
+  defp rename_input(%Axon.None{} = none, _name, _names), do: none
+
+  defp rename_input(%Nx.Tensor{} = tensor, name, names) do
+    actual = Nx.names(tensor)
+
+    merged =
+      if length(actual) == length(names) do
+        # declared names win over nil, incoming names are kept where
+        # the input declares nil, and conflicting names are an error
+        Enum.zip_with(actual, names, fn
+          actual_name, nil ->
+            actual_name
+
+          nil, declared_name ->
+            declared_name
+
+          same, same ->
+            same
+
+          _, _ ->
+            raise ArgumentError,
+                  "input #{inspect(name)} expected axis names #{inspect(names)}," <>
+                    " but received a tensor with names #{inspect(actual)}"
+        end)
+      else
+        # let Nx raise its rank mismatch error
+        names
+      end
+
+    Nx.rename(tensor, Axon.Shape.validate_axis_names!(merged))
+  end
+
+  defp rename_input(other, name, _names) do
+    raise ArgumentError,
+          "input #{inspect(name)} declares axis names, so it must receive" <>
+            " a tensor, got: #{inspect(other)}"
   end
 
   defp get_input(all_input_names, inputs, name, optional?) do
