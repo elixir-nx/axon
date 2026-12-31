@@ -2,6 +2,13 @@ defmodule Axon.Loop.State do
   @moduledoc """
   Accumulated state in an Axon.Loop.
 
+  This is what `Axon.Loop.run/4` returns. Any values of interest, such as
+  the trained model state of a supervised training loop, are extracted from
+  the returned state:
+
+      %Axon.Loop.State{step_state: %{model_state: model_state}} =
+        Axon.Loop.run(loop, data)
+
   Loop state is a struct:
 
       %State{
@@ -44,6 +51,9 @@ defmodule Axon.Loop.State do
   `event_counts` is a metadata field which stores information about the number
   of times each event has been fired. This is useful when creating custom filters.
 
+  `epoch_snapshot?` marks completed epochs emitted by `Axon.Loop.stream/4`.
+  These states resume at the next epoch.
+
   `status` refers to the loop state status after the loop has executed. You can
   use this to determine if the loop ran to completion or if it was halted early.
   """
@@ -51,6 +61,7 @@ defmodule Axon.Loop.State do
   defstruct [
     :step_state,
     :status,
+    epoch_snapshot?: false,
     handler_metadata: %{},
     epoch: 0,
     max_epoch: 1,

@@ -9,6 +9,102 @@ defmodule AxonTest do
       assert %Axon{output: id, nodes: nodes} = Axon.input("input", shape: {32, 1, 28, 28})
       assert %Axon.Node{op: :input, parent: []} = nodes[id]
     end
+
+    test "works with names" do
+      assert %Axon{output: id, nodes: nodes} =
+               Axon.input("x", shape: {nil, 8}, names: [:batch, :features])
+
+      assert %Axon.Node{op: :input, opts: opts} = nodes[id]
+      assert opts[:shape] == {nil, 8}
+      assert opts[:names] == [:batch, :features]
+    end
+
+    test "works with names and no shape" do
+      assert %Axon{output: id, nodes: nodes} = Axon.input("x", names: [:batch, :features])
+      assert %Axon.Node{op: :input, opts: opts} = nodes[id]
+      assert opts[:shape] == nil
+      assert opts[:names] == [:batch, :features]
+    end
+
+    test "does not store names when not given" do
+      assert %Axon{output: id, nodes: nodes} = Axon.input("x", shape: {nil, 8})
+      assert %Axon.Node{op: :input, opts: [shape: {nil, 8}, optional: false]} = nodes[id]
+    end
+
+    test "raises on names with wrong rank" do
+      assert_raise ArgumentError, ~r/invalid names for tensor of rank 2/, fn ->
+        Axon.input("x", shape: {nil, 8}, names: [:batch])
+      end
+    end
+
+    test "raises on invalid names" do
+      assert_raise ArgumentError, ~r/names must be a list of atoms or nil/, fn ->
+        Axon.input("x", shape: {nil, 8}, names: ["batch", :features])
+      end
+
+      assert_raise ArgumentError, ~r/names must be a list of atoms or nil/, fn ->
+        Axon.input("x", shape: {nil, 8}, names: :batch)
+      end
+    end
+
+    test "rejects duplicate axis names but allows multiple unnamed axes" do
+      assert_raise ArgumentError, ~r/duplicate axis names/, fn ->
+        Axon.input("x", names: [:features, nil, :features])
+      end
+
+      assert %Axon{} = Axon.input("x", names: [nil, nil])
+    end
+
+    test "rejects names for a shape mixing dimensions and nested shapes" do
+      assert_raise ArgumentError, ~r/only supported for inputs with a tensor shape/, fn ->
+        Axon.input("x", shape: {nil, {2, 3}}, names: [:batch, :features])
+      end
+    end
+
+    test "raises on names with container shape" do
+      assert_raise ArgumentError, ~r/only supported for inputs with a tensor shape/, fn ->
+        Axon.input("x", shape: %{a: {nil, 2}}, names: [:batch, :x])
+      end
+    end
+  end
+
+  describe "param" do
+    test "defaults to no constraint" do
+      assert %Axon.Parameter{constraint: nil} = Axon.param("k", {1, 1})
+      assert %Axon.Parameter{constraint: nil} = Axon.parameter("k", {1, 1})
+    end
+
+    test "stores a named constraint as a function" do
+      assert %Axon.Parameter{constraint: f} = Axon.param("k", {1, 1}, constraint: :non_negative)
+      assert is_function(f, 1)
+      assert Nx.to_number(f.(Nx.tensor(-1.0))) == 0.0
+
+      assert %Axon.Parameter{constraint: f} =
+               Axon.parameter("k", fn x -> x end, constraint: :unit_norm)
+
+      assert is_function(f, 1)
+    end
+
+    test "stores a custom constraint function" do
+      constraint = fn x -> Nx.multiply(x, 2) end
+
+      assert %Axon.Parameter{constraint: ^constraint} =
+               Axon.param("k", {1, 1}, constraint: constraint)
+    end
+
+    test "fails on bad constraints" do
+      assert_raise ArgumentError, ~r/constraint must be one of/, fn ->
+        Axon.param("k", {1, 1}, constraint: :bad)
+      end
+
+      assert_raise ArgumentError, ~r/constraint must be one of/, fn ->
+        Axon.param("k", {1, 1}, constraint: fn a, _b -> a end)
+      end
+
+      assert_raise ArgumentError, ~r/constraint must be one of/, fn ->
+        Axon.parameter("k", Nx.template({1, 1}, :f32), constraint: :bad)
+      end
+    end
   end
 
   describe "constant" do
@@ -680,6 +776,67 @@ defmodule AxonTest do
     end
   end
 
+  describe "elem" do
+    test "extracts a tuple element from a container output" do
+      inp1 = Axon.input("input_0", shape: {nil, 1})
+      inp2 = Axon.input("input_1", shape: {nil, 2})
+
+      model = Axon.container({inp1, inp2}) |> Axon.elem(1)
+
+      inputs = %{
+        "input_0" => Nx.tensor([[1.0]]),
+        "input_1" => Nx.tensor([[3.0, 4.0]])
+      }
+
+      assert Axon.predict(model, Axon.ModelState.empty(), inputs) ==
+               Nx.tensor([[3.0, 4.0]])
+    end
+
+    test "tags the resulting layer with the :elem op_name" do
+      inp = Axon.input("input", shape: {nil, 1})
+
+      assert %Axon{output: id, nodes: nodes} =
+               Axon.container({inp, inp}) |> Axon.elem(0)
+
+      assert %Axon.Node{op_name: :elem} = nodes[id]
+    end
+  end
+
+  describe "fetch" do
+    test "extracts a map value from a container output" do
+      inp1 = Axon.input("input_0", shape: {nil, 1})
+      inp2 = Axon.input("input_1", shape: {nil, 2})
+
+      model = Axon.container(%{a: inp1, b: inp2}) |> Axon.fetch(:b)
+
+      inputs = %{
+        "input_0" => Nx.tensor([[1.0]]),
+        "input_1" => Nx.tensor([[3.0, 4.0]])
+      }
+
+      assert Axon.predict(model, Axon.ModelState.empty(), inputs) ==
+               Nx.tensor([[3.0, 4.0]])
+    end
+
+    test "tags the resulting layer with the :fetch op_name" do
+      inp = Axon.input("input", shape: {nil, 1})
+
+      assert %Axon{output: id, nodes: nodes} =
+               Axon.container(%{a: inp}) |> Axon.fetch(:a)
+
+      assert %Axon.Node{op_name: :fetch} = nodes[id]
+    end
+
+    test "raises at predict time when key is missing" do
+      inp = Axon.input("input", shape: {nil, 1})
+      model = Axon.container(%{a: inp}) |> Axon.fetch(:missing)
+
+      assert_raise Axon.CompileError, fn ->
+        Axon.predict(model, Axon.ModelState.empty(), %{"input" => Nx.tensor([[1.0]])})
+      end
+    end
+  end
+
   describe "embedding" do
     test "works with defaults" do
       assert %Axon{output: id, nodes: nodes} =
@@ -719,6 +876,35 @@ defmodule AxonTest do
                |> Axon.transpose([2, 1, 0])
 
       assert %Axon.Node{} = nodes[id]
+    end
+  end
+
+  describe "rename" do
+    test "requires unique non-nil axis names" do
+      input = Axon.input("x")
+      assert %Axon{} = Axon.rename(input, [nil, nil])
+
+      assert_raise ArgumentError, ~r/duplicate axis names/, fn ->
+        Axon.rename(input, [:features, :features])
+      end
+    end
+
+    test "works with batch input" do
+      assert %Axon{output: id, nodes: nodes} =
+               Axon.input("x", shape: {nil, 8}) |> Axon.rename([:batch, :hidden])
+
+      assert %Axon.Node{op: :rename, op_name: :rename, opts: [names: [:batch, :hidden]]} =
+               nodes[id]
+    end
+
+    test "raises on invalid names" do
+      assert_raise ArgumentError, ~r/names must be a list of atoms or nil/, fn ->
+        Axon.input("x", shape: {nil, 8}) |> Axon.rename([:batch, "hidden"])
+      end
+
+      assert_raise ArgumentError, ~r/names must be a list of atoms or nil/, fn ->
+        Axon.input("x", shape: {nil, 8}) |> Axon.rename(:batch)
+      end
     end
   end
 
@@ -892,5 +1078,427 @@ defmodule AxonTest do
 
       assert %Axon.None{} = Axon.get_output_shape(model, %{"values" => Nx.template({1, 1}, :f32)})
     end
+  end
+
+  describe "namespace" do
+    defp init_param_keys(model) do
+      {init_fn, _predict_fn} = Axon.build(model)
+      state = init_fn.(%{"input" => Nx.template({1, 4}, :f32)}, Axon.ModelState.empty())
+      state.data |> Map.keys() |> Enum.sort()
+    end
+
+    test "single namespace prefixes leaf names" do
+      input = Axon.input("input", shape: {nil, 4})
+
+      model =
+        Axon.namespace("attention", fn ->
+          input
+          |> Axon.dense(8, name: "q_proj")
+          |> Axon.dense(8, name: "out_proj")
+        end)
+
+      assert init_param_keys(model) == ["attention.out_proj", "attention.q_proj"]
+    end
+
+    test "pipe form threads an input into an arity-1 closure" do
+      input = Axon.input("input", shape: {nil, 4})
+
+      model =
+        Axon.namespace(input, "ffn", fn x ->
+          x
+          |> Axon.dense(8, name: "up_proj")
+          |> Axon.dense(4, name: "down_proj")
+        end)
+
+      assert init_param_keys(model) == ["ffn.down_proj", "ffn.up_proj"]
+    end
+
+    test "nested namespaces stack with a dot separator" do
+      input = Axon.input("input", shape: {nil, 4})
+
+      model =
+        Axon.namespace("outer", fn ->
+          Axon.namespace("inner", fn ->
+            Axon.dense(input, 8, name: "proj")
+          end)
+        end)
+
+      assert init_param_keys(model) == ["outer.inner.proj"]
+    end
+
+    test "layers from outer scope are not renamed" do
+      input = Axon.input("input", shape: {nil, 4})
+      preprocessed = Axon.dense(input, 4, name: "preprocess")
+
+      model =
+        Axon.namespace(preprocessed, "head", fn x ->
+          Axon.dense(x, 1, name: "logits")
+        end)
+
+      assert init_param_keys(model) == ["head.logits", "preprocess"]
+    end
+
+    test "auto-generated leaf names are also prefixed" do
+      input = Axon.input("input", shape: {nil, 4})
+
+      model =
+        Axon.namespace("block", fn ->
+          input
+          |> Axon.dense(8)
+          |> Axon.dense(8)
+        end)
+
+      keys = init_param_keys(model)
+      assert Enum.all?(keys, &String.starts_with?(&1, "block."))
+      assert length(keys) == 2
+    end
+
+    test "namespace introduces no extra graph node" do
+      input = Axon.input("input", shape: {nil, 4})
+      bare = Axon.dense(input, 8, name: "proj")
+      wrapped = Axon.namespace("ns", fn -> Axon.dense(input, 8, name: "proj") end)
+
+      bare_ops = Axon.get_op_counts(bare)
+      wrapped_ops = Axon.get_op_counts(wrapped)
+
+      assert bare_ops == wrapped_ops
+      refute Map.has_key?(wrapped_ops, :namespace)
+      refute Map.has_key?(wrapped_ops, :block)
+    end
+
+    test "predict produces the same numerical output as the bare form" do
+      input = Axon.input("input", shape: {nil, 4})
+
+      bare = Axon.dense(input, 8, name: "proj")
+      wrapped = Axon.namespace("ns", fn -> Axon.dense(input, 8, name: "proj") end)
+
+      {init_bare, predict_bare} = Axon.build(bare)
+      {init_wrapped, predict_wrapped} = Axon.build(wrapped)
+
+      template = %{"input" => Nx.template({1, 4}, :f32)}
+      state_bare = init_bare.(template, Axon.ModelState.empty())
+      state_wrapped = init_wrapped.(template, Axon.ModelState.empty())
+
+      # Same fan-in shape => identical default initializer values for the
+      # kernel and bias, just stored under different paths. Patch the
+      # wrapped state's params over from the bare state so we compare
+      # apples to apples on the prediction side.
+      patched =
+        update_in(state_wrapped.data, fn _ ->
+          %{"ns.proj" => state_bare.data["proj"]}
+        end)
+
+      inputs = %{"input" => Nx.tensor([[1.0, 2.0, 3.0, 4.0]])}
+      assert_all_close(predict_bare.(state_bare, inputs), predict_wrapped.(patched, inputs))
+    end
+
+    test "raises when the closure does not return an Axon graph" do
+      assert_raise ArgumentError, ~r/expected the closure to return an %Axon{}/, fn ->
+        Axon.namespace("oops", fn -> :not_an_axon end)
+      end
+    end
+
+    test "raises when the pipe form's closure has the wrong arity" do
+      input = Axon.input("input", shape: {nil, 4})
+
+      # Applied dynamically so the compiler's type checker does not flag the
+      # deliberately mismatched arity at compile time.
+      args = [input, "ns", fn -> Axon.dense(input, 8) end]
+
+      assert_raise FunctionClauseError, fn ->
+        apply(Axon, :namespace, args)
+      end
+    end
+  end
+
+  describe "capture" do
+    test "captures entire model with single input" do
+      model =
+        Axon.input("features", shape: {nil, 10})
+        |> Axon.dense(32, name: "dense1")
+        |> Axon.dense(16, name: "dense2")
+
+      captured = Axon.capture(model)
+      assert is_function(captured, 1)
+
+      # Use with new input
+      new_input = Axon.input("my_input", shape: {nil, 10})
+      new_model = captured.(new_input)
+
+      # Verify new model has the new input
+      assert %{"my_input" => _} = Axon.get_inputs(new_model)
+      refute Map.has_key?(Axon.get_inputs(new_model), "features")
+
+      # Verify layers are preserved
+      props = Axon.properties(new_model)
+      assert Map.has_key?(props, "dense1")
+      assert Map.has_key?(props, "dense2")
+    end
+
+    test "captures up to specific layer with :to option" do
+      model =
+        Axon.input("features", shape: {nil, 10})
+        |> Axon.dense(32, name: "hidden1")
+        |> Axon.relu(name: "relu1")
+        |> Axon.dense(16, name: "hidden2")
+        |> Axon.dense(2, name: "output")
+
+      captured = Axon.capture(model, to: "hidden2")
+
+      new_input = Axon.input("x", shape: {nil, 10})
+      new_model = captured.(new_input)
+
+      props = Axon.properties(new_model)
+      assert Map.has_key?(props, "hidden1")
+      assert Map.has_key?(props, "relu1")
+      assert Map.has_key?(props, "hidden2")
+      refute Map.has_key?(props, "output")
+    end
+
+    test "captures multi-output models with :to before or after the head split" do
+      shared =
+        Axon.input("x", shape: {nil, 4})
+        |> Axon.dense(8, name: "trunk")
+        |> Axon.relu(name: "shared")
+
+      model =
+        Axon.container(%{
+          a: Axon.dense(shared, 2, name: "head_a"),
+          b: Axon.dense(shared, 3, name: "head_b")
+        })
+
+      template = %{"y" => Nx.template({1, 4}, :f32)}
+      new_input = Axon.input("y", shape: {nil, 4})
+
+      # Capture shared trunk: single tensor, both heads and container dropped
+      to_shared = Axon.capture(model, to: "shared").(new_input)
+      shared_props = Axon.properties(to_shared)
+      assert Map.has_key?(shared_props, "shared")
+      assert Map.has_key?(shared_props, "trunk")
+      refute Map.has_key?(shared_props, "head_a")
+      refute Map.has_key?(shared_props, "head_b")
+      refute Map.has_key?(shared_props, "container_0")
+      assert %Nx.Tensor{shape: {1, 8}} = Axon.get_output_shape(to_shared, template)
+
+      # Capture one head after the split: sibling head and container dropped
+      to_head = Axon.capture(model, to: "head_a").(new_input)
+      head_props = Axon.properties(to_head)
+      assert Map.has_key?(head_props, "head_a")
+      assert Map.has_key?(head_props, "shared")
+      refute Map.has_key?(head_props, "head_b")
+      refute Map.has_key?(head_props, "container_0")
+      assert %Nx.Tensor{shape: {1, 2}} = Axon.get_output_shape(to_head, template)
+
+      # No :to keeps the multi-output container
+      full = Axon.capture(model).(new_input)
+      full_props = Axon.properties(full)
+      assert Map.has_key?(full_props, "head_a")
+      assert Map.has_key?(full_props, "head_b")
+      assert Map.has_key?(full_props, "container_0")
+
+      assert %{a: %Nx.Tensor{shape: {1, 2}}, b: %Nx.Tensor{shape: {1, 3}}} =
+               Axon.get_output_shape(full, template)
+    end
+
+    test "works with multiple inputs using map" do
+      input1 = Axon.input("image", shape: {nil, 784})
+      input2 = Axon.input("text", shape: {nil, 128})
+
+      model =
+        Axon.concatenate(input1, input2)
+        |> Axon.dense(64, name: "combined")
+
+      captured = Axon.capture(model)
+
+      new_image = Axon.input("my_image", shape: {nil, 784})
+      new_text = Axon.input("my_text", shape: {nil, 128})
+
+      new_model = captured.(%{"image" => new_image, "text" => new_text})
+
+      inputs = Axon.get_inputs(new_model)
+      assert Map.has_key?(inputs, "my_image")
+      assert Map.has_key?(inputs, "my_text")
+      refute Map.has_key?(inputs, "image")
+      refute Map.has_key?(inputs, "text")
+    end
+
+    test "single input and single output keep their values" do
+      model =
+        Axon.input("x", shape: {nil, 2})
+        |> Axon.dense(3, name: "out", kernel_initializer: :ones, bias_initializer: :zeros)
+
+      input = Nx.tensor([[1.0, 2.0]])
+      captured = Axon.capture(model).(Axon.input("x2", shape: {nil, 2}))
+
+      assert Axon.get_inputs(captured) == %{"x2" => {nil, 2}}
+      assert predict_capture(captured, input) == predict_capture(model, input)
+      assert predict_capture(captured, input) == Nx.tensor([[3.0, 3.0, 3.0]])
+    end
+
+    test "single input and multiple outputs keep their values" do
+      shared =
+        Axon.input("x", shape: {nil, 2})
+        |> Axon.dense(3, name: "trunk", kernel_initializer: :ones, bias_initializer: :zeros)
+
+      model =
+        Axon.container(%{
+          a:
+            Axon.dense(shared, 1,
+              name: "head_a",
+              kernel_initializer: :ones,
+              bias_initializer: :zeros
+            ),
+          b:
+            Axon.dense(shared, 2,
+              name: "head_b",
+              kernel_initializer: :ones,
+              bias_initializer: :zeros
+            )
+        })
+
+      input = Nx.tensor([[1.0, 2.0]])
+      captured = Axon.capture(model).(Axon.input("x2", shape: {nil, 2}))
+
+      assert Axon.get_inputs(captured) == %{"x2" => {nil, 2}}
+
+      assert %{a: a, b: b} = predict_capture(captured, input)
+      assert predict_capture(captured, input) == predict_capture(model, input)
+      assert a == Nx.tensor([[9.0]])
+      assert b == Nx.tensor([[9.0, 9.0]])
+    end
+
+    test "multiple inputs and a single output keep their values" do
+      left = Axon.input("left", shape: {nil, 2})
+      right = Axon.input("right", shape: {nil, 2})
+
+      model =
+        Axon.add(left, right)
+        |> Axon.dense(2, name: "out", kernel_initializer: :ones, bias_initializer: :zeros)
+
+      captured =
+        Axon.capture(model).(%{
+          "left" => Axon.input("left2", shape: {nil, 2}),
+          "right" => Axon.input("right2", shape: {nil, 2})
+        })
+
+      assert Axon.get_inputs(captured) == %{"left2" => {nil, 2}, "right2" => {nil, 2}}
+
+      original = %{"left" => Nx.tensor([[1.0, 2.0]]), "right" => Nx.tensor([[3.0, 4.0]])}
+      replaced = %{"left2" => Nx.tensor([[1.0, 2.0]]), "right2" => Nx.tensor([[3.0, 4.0]])}
+
+      assert predict_capture(captured, replaced) == predict_capture(model, original)
+      assert predict_capture(captured, replaced) == Nx.tensor([[10.0, 10.0]])
+    end
+
+    test "multiple inputs and multiple outputs keep their values" do
+      left = Axon.input("left", shape: {nil, 2})
+      right = Axon.input("right", shape: {nil, 2})
+      summed = Axon.add(left, right)
+
+      model =
+        Axon.container(%{
+          a:
+            Axon.dense(summed, 1,
+              name: "head_a",
+              kernel_initializer: :ones,
+              bias_initializer: :zeros
+            ),
+          b:
+            Axon.dense(summed, 2,
+              name: "head_b",
+              kernel_initializer: :ones,
+              bias_initializer: :zeros
+            )
+        })
+
+      captured =
+        Axon.capture(model).(%{
+          "left" => Axon.input("left2", shape: {nil, 2}),
+          "right" => Axon.input("right2", shape: {nil, 2})
+        })
+
+      assert Axon.get_inputs(captured) == %{"left2" => {nil, 2}, "right2" => {nil, 2}}
+
+      original = %{"left" => Nx.tensor([[1.0, 2.0]]), "right" => Nx.tensor([[3.0, 4.0]])}
+      replaced = %{"left2" => Nx.tensor([[1.0, 2.0]]), "right2" => Nx.tensor([[3.0, 4.0]])}
+
+      assert %{a: a, b: b} = predict_capture(captured, replaced)
+      assert predict_capture(captured, replaced) == predict_capture(model, original)
+      assert a == Nx.tensor([[10.0]])
+      assert b == Nx.tensor([[10.0, 10.0]])
+    end
+
+    test "raises on invalid layer name" do
+      model =
+        Axon.input("features", shape: {nil, 10})
+        |> Axon.dense(32, name: "dense1")
+
+      assert_raise ArgumentError, ~r/layer "nonexistent" not found/, fn ->
+        Axon.capture(model, to: "nonexistent")
+      end
+    end
+
+    test "raises on missing inputs for multi-input model" do
+      input1 = Axon.input("a", shape: {nil, 10})
+      input2 = Axon.input("b", shape: {nil, 10})
+
+      model = Axon.add(input1, input2) |> Axon.dense(5)
+      captured = Axon.capture(model)
+
+      new_a = Axon.input("new_a", shape: {nil, 10})
+
+      assert_raise ArgumentError, ~r/missing inputs/, fn ->
+        captured.(%{"a" => new_a})
+      end
+    end
+
+    test "raises when single input passed to multi-input model" do
+      input1 = Axon.input("a", shape: {nil, 10})
+      input2 = Axon.input("b", shape: {nil, 10})
+
+      model = Axon.add(input1, input2)
+      captured = Axon.capture(model)
+
+      single_input = Axon.input("x", shape: {nil, 10})
+
+      assert_raise ArgumentError, ~r/model has 2 inputs/, fn ->
+        captured.(single_input)
+      end
+    end
+
+    test "captured model can be executed" do
+      model =
+        Axon.input("features", shape: {nil, 2})
+        |> Axon.dense(4, name: "dense1", kernel_initializer: :ones, bias_initializer: :zeros)
+        |> Axon.relu(name: "relu")
+        |> Axon.dense(2, name: "dense2", kernel_initializer: :ones, bias_initializer: :zeros)
+
+      # Capture up to relu
+      captured = Axon.capture(model, to: "relu")
+      new_input = Axon.input("x", shape: {nil, 2})
+      new_model = captured.(new_input)
+
+      # Build and run
+      {init_fn, predict_fn} = Axon.build(new_model)
+      params = init_fn.(Nx.template({1, 2}, :f32), Axon.ModelState.empty())
+
+      input = Nx.tensor([[1.0, 2.0]])
+      result = predict_fn.(params, input)
+
+      # With ones kernel: [1,2] dot ones(2,4) = [3,3,3,3], relu keeps it positive
+      assert Nx.shape(result) == {1, 4}
+    end
+  end
+
+  defp predict_capture(model, input) do
+    {init_fn, predict_fn} = Axon.build(model)
+    params = init_fn.(capture_template(input), Axon.ModelState.empty())
+    predict_fn.(params, input)
+  end
+
+  defp capture_template(%Nx.Tensor{} = tensor), do: Nx.template(Nx.shape(tensor), Nx.type(tensor))
+
+  defp capture_template(inputs) when is_map(inputs) do
+    Map.new(inputs, fn {name, tensor} -> {name, capture_template(tensor)} end)
   end
 end
