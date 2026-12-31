@@ -14,7 +14,7 @@
 
     <script src="dist/handlebars.runtime-NWIB6V2M.js"></script>
     <script src="dist/handlebars.templates-K7URE6B4.js"></script>
-    <script src="dist/sidebar_items-27A9833C.js"></script>
+    <script src="dist/sidebar_items-617AC4B3.js"></script>
     <script src="docs_config.js"></script>
     <script async src="dist/html-YIPIRHGU.js"></script>
 
@@ -142,6 +142,20 @@ means they can be called from within <code class="inline">defn</code>.</p>
       </a>
       <span class="text">Summary</span>
     </h1>
+<div class="summary-types summary">
+  <h2>
+    <a href="#types">Types</a>
+  </h2>
+
+    <div class="summary-row">
+      <div class="summary-signature">
+        <a href="#t:t/0" data-no-tooltip translate="no">t()</a>
+
+      </div>
+
+    </div>
+
+</div>
 <div class="summary-functions summary">
   <h2>
     <a href="#functions">Functions</a>
@@ -286,6 +300,52 @@ using the given mask.</p></div>
   </section>
 
 
+  <section id="types" class="details-list">
+    <h1 class="section-heading">
+      <a class="hover-link" href="#types">
+        <i class="ri-link-m" aria-hidden="true"></i>
+      </a>
+      <span class="text">Types</span>
+    </h1>
+    <div class="types-list">
+<section class="detail" id="t:t/0">
+
+  <div class="detail-header">
+    <a href="#t:t/0" class="detail-link" data-no-tooltip title="Link to this type">
+      <i class="ri-link-m" aria-hidden="true"></i>
+      <span class="sr-only">Link to this type</span>
+    </a>
+    <h1 class="signature" translate="no">t()</h1>
+
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L19" class="icon-action" rel="help" title="View Source">
+       <i class="ri-code-s-slash-line" aria-hidden="true"></i>
+       <span class="sr-only">View Source</span>
+     </a>
+
+
+  </div>
+
+  <section class="docstring">
+
+      <div class="specs">
+
+          <pre translate="no"><span class="attribute">@type</span> t() :: %Axon.ModelState{
+  constraints: <a href="https://hexdocs.pm/elixir/typespecs.html#basic-types">map</a>(),
+  data: <a href="https://hexdocs.pm/elixir/typespecs.html#basic-types">map</a>(),
+  frozen_parameters: <a href="https://hexdocs.pm/elixir/typespecs.html#basic-types">map</a>(),
+  parameters: <a href="https://hexdocs.pm/elixir/typespecs.html#basic-types">map</a>(),
+  state: <a href="https://hexdocs.pm/elixir/typespecs.html#basic-types">map</a>()
+}</pre>
+
+      </div>
+
+
+  </section>
+</section>
+
+    </div>
+  </section>
+
   <section id="functions" class="details-list">
     <h1 class="section-heading">
       <a class="hover-link" href="#functions">
@@ -303,7 +363,7 @@ using the given mask.</p></div>
     </a>
     <h1 class="signature" translate="no">apply_constraints(model_state)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L186" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L194" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -329,7 +389,7 @@ tied and quantized parameters, and state are left untouched.</p>
     </a>
     <h1 class="signature" translate="no">constrain(model_state, mask, constraint)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L162" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L170" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -343,11 +403,11 @@ tied and quantized parameters, and state are left untouched.</p>
 leaf parameter and returns <code class="inline">true</code> if <code class="inline">constraint</code> should be applied
 to it or <code class="inline">false</code> otherwise. <code class="inline">constraint</code> is an arity 1 function which
 receives a parameter tensor and returns the projected tensor, such as
-the functions in <a href="Axon.Constraints.html"><code class="inline">Axon.Constraints</code></a>:</p><pre><code class="makeup elixir" translate="no"><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">constrain</span><span class="p" data-group-id="9658355689-1">(</span><span class="w">
+the functions in <a href="Axon.Constraints.html"><code class="inline">Axon.Constraints</code></a>:</p><pre><code class="makeup elixir" translate="no"><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">constrain</span><span class="p" data-group-id="2215549825-1">(</span><span class="w">
   </span><span class="n">model_state</span><span class="p">,</span><span class="w">
-  </span><span class="o">&amp;</span><span class="n">match?</span><span class="p" data-group-id="9658355689-2">(</span><span class="p" data-group-id="9658355689-3">[</span><span class="bp">_</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="9658355689-3">]</span><span class="p">,</span><span class="w"> </span><span class="ni">&amp;1</span><span class="p" data-group-id="9658355689-2">)</span><span class="p">,</span><span class="w">
-  </span><span class="nc">Axon.Constraints</span><span class="o">.</span><span class="n">max_norm</span><span class="p" data-group-id="9658355689-4">(</span><span class="ss">max</span><span class="p">:</span><span class="w"> </span><span class="mf">2.0</span><span class="p" data-group-id="9658355689-4">)</span><span class="w">
-</span><span class="p" data-group-id="9658355689-1">)</span></code></pre><p>Constraining a parameter again replaces its previous constraint.</p><p><a href="Axon.Loop.html#train_step/4"><code class="inline">Axon.Loop.train_step/4</code></a> applies constraints to the parameters produced
+  </span><span class="o">&amp;</span><span class="n">match?</span><span class="p" data-group-id="2215549825-2">(</span><span class="p" data-group-id="2215549825-3">[</span><span class="bp">_</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="2215549825-3">]</span><span class="p">,</span><span class="w"> </span><span class="ni">&amp;1</span><span class="p" data-group-id="2215549825-2">)</span><span class="p">,</span><span class="w">
+  </span><span class="nc">Axon.Constraints</span><span class="o">.</span><span class="n">max_norm</span><span class="p" data-group-id="2215549825-4">(</span><span class="ss">max</span><span class="p">:</span><span class="w"> </span><span class="mf">2.0</span><span class="p" data-group-id="2215549825-4">)</span><span class="w">
+</span><span class="p" data-group-id="2215549825-1">)</span></code></pre><p>Constraining a parameter again replaces its previous constraint.</p><p><a href="Axon.Loop.html#train_step/4"><code class="inline">Axon.Loop.train_step/4</code></a> applies constraints to the parameters produced
 by every optimizer update, and <a href="#apply_constraints/1"><code class="inline">apply_constraints/1</code></a> applies them to a
 model state directly. Only trainable, non-frozen parameters are
 constrained.</p><p>Constraints are stored as functions in the model state metadata, so
@@ -364,7 +424,7 @@ deserialized when the module defining the constraint is available.</p>
     </a>
     <h1 class="signature" translate="no">empty()</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L258" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L266" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -388,7 +448,7 @@ deserialized when the module defining the constraint is available.</p>
     </a>
     <h1 class="signature" translate="no">freeze(model_state, mask \\ fn _ -&gt; true end)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L74" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L82" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -402,10 +462,10 @@ deserialized when the module defining the constraint is available.</p>
 using the given mask.</p><p>The mask is an arity 1 function which takes the access path to the
 leaf parameter and returns <code class="inline">true</code> if the parameter should be frozen
 or <code class="inline">false</code> otherwise. With this, you can construct flexible masking
-policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="1298572841-1">fn</span><span class="w">
-  </span><span class="p" data-group-id="1298572841-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="1298572841-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">String</span><span class="o">.</span><span class="n">to_integer</span><span class="p" data-group-id="1298572841-3">(</span><span class="n">n</span><span class="p" data-group-id="1298572841-3">)</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
+policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="1513356471-1">fn</span><span class="w">
+  </span><span class="p" data-group-id="1513356471-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="1513356471-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">String</span><span class="o">.</span><span class="n">to_integer</span><span class="p" data-group-id="1513356471-3">(</span><span class="n">n</span><span class="p" data-group-id="1513356471-3">)</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
   </span><span class="bp">_</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="no">false</span><span class="w">
-</span><span class="k" data-group-id="1298572841-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
+</span><span class="k" data-group-id="1513356471-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
 freezing the entire model.</p>
   </section>
 </section>
@@ -418,7 +478,7 @@ freezing the entire model.</p>
     </a>
     <h1 class="signature" translate="no">frozen_parameters(model_state)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L227" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L235" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -440,7 +500,7 @@ freezing the entire model.</p>
     </a>
     <h1 class="signature" translate="no">frozen_state(model_state)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L245" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L253" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -462,7 +522,7 @@ freezing the entire model.</p>
     </a>
     <h1 class="signature" translate="no">merge(lhs, model_state, fun)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L48" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L56" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -484,7 +544,7 @@ freezing the entire model.</p>
     </a>
     <h1 class="signature" translate="no">new(data)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L266" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L274" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -509,7 +569,7 @@ map.</p>
     </a>
     <h1 class="signature" translate="no">tie(model_state, destination, source, opts \\ [])</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L304" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L312" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -536,12 +596,12 @@ an embedding layer to an output projection.</li></ul><h2 id="tie/4-examples" cla
   <span class="text">Examples</span>
 </h2>
 <pre><code class="makeup elixir" translate="no"><span class="c1"># Tie output projection to embedding weights (transposed)</span><span class="w">
-</span><span class="n">model_state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">tie</span><span class="p" data-group-id="4043435044-1">(</span><span class="w">
+</span><span class="n">model_state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">tie</span><span class="p" data-group-id="4518637901-1">(</span><span class="w">
   </span><span class="n">model_state</span><span class="p">,</span><span class="w">
-  </span><span class="p" data-group-id="4043435044-2">[</span><span class="s">&quot;output&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="4043435044-2">]</span><span class="p">,</span><span class="w">
-  </span><span class="p" data-group-id="4043435044-3">[</span><span class="s">&quot;embed&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="4043435044-3">]</span><span class="p">,</span><span class="w">
+  </span><span class="p" data-group-id="4518637901-2">[</span><span class="s">&quot;output&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="4518637901-2">]</span><span class="p">,</span><span class="w">
+  </span><span class="p" data-group-id="4518637901-3">[</span><span class="s">&quot;embed&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="4518637901-3">]</span><span class="p">,</span><span class="w">
   </span><span class="ss">transform</span><span class="p">:</span><span class="w"> </span><span class="o">&amp;</span><span class="nc">Nx</span><span class="o">.</span><span class="n">transpose</span><span class="o">/</span><span class="mi">1</span><span class="w">
-</span><span class="p" data-group-id="4043435044-1">)</span></code></pre>
+</span><span class="p" data-group-id="4518637901-1">)</span></code></pre>
   </section>
 </section>
 <section class="detail" id="trainable_parameters/1">
@@ -553,7 +613,7 @@ an embedding layer to an output projection.</li></ul><h2 id="tie/4-examples" cla
     </a>
     <h1 class="signature" translate="no">trainable_parameters(model_state)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L213" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L221" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -575,7 +635,7 @@ an embedding layer to an output projection.</li></ul><h2 id="tie/4-examples" cla
     </a>
     <h1 class="signature" translate="no">trainable_state(model_state)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L236" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L244" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -599,7 +659,7 @@ an embedding layer to an output projection.</li></ul><h2 id="tie/4-examples" cla
     </a>
     <h1 class="signature" translate="no">unfreeze(model_state, mask \\ fn _ -&gt; true end)</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L112" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L120" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
@@ -613,10 +673,10 @@ an embedding layer to an output projection.</li></ul><h2 id="tie/4-examples" cla
 using the given mask.</p><p>The mask is an arity 1 function which takes the access path to the
 leaf parameter and returns <code class="inline">true</code> if the parameter should be unfrozen
 or <code class="inline">false</code> otherwise. With this, you can construct flexible masking
-policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="0587396134-1">fn</span><span class="w">
-  </span><span class="p" data-group-id="0587396134-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="0587396134-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">n</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
+policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="2074953563-1">fn</span><span class="w">
+  </span><span class="p" data-group-id="2074953563-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="2074953563-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">n</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
   </span><span class="bp">_</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="no">false</span><span class="w">
-</span><span class="k" data-group-id="0587396134-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
+</span><span class="k" data-group-id="2074953563-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
 unfreezing the entire model.</p>
   </section>
 </section>
@@ -631,7 +691,7 @@ unfreezing the entire model.</p>
     </a>
     <h1 class="signature" translate="no">update(model_state, updated_parameters, updated_state \\ %{})</h1>
 
-      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L24" class="icon-action" rel="help" title="View Source">
+      <a href="https://github.com/elixir-nx/axon/blob/v0.9.0/lib/axon/model_state.ex#L32" class="icon-action" rel="help" title="View Source">
        <i class="ri-code-s-slash-line" aria-hidden="true"></i>
        <span class="sr-only">View Source</span>
      </a>
