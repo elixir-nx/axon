@@ -411,6 +411,10 @@ defmodule Axon.Layers do
       of interior padding applied is given by `kernel_dilation - 1`.
       Defaults to `1` or no dilation.
 
+    * `:feature_group_size` - feature group size for the convolution.
+      Splits the input channels into that many groups, each convolved
+      with its own slice of the kernel. Defaults to `1`.
+
     * `:channels ` - channel configuration. One of `:first` or `:last`.
       Defaults to `:last`.
 
@@ -468,6 +472,7 @@ defmodule Axon.Layers do
         strides: 1,
         padding: :valid,
         kernel_dilation: 1,
+        feature_group_size: 1,
         channels: :last,
         mode: :inference
       )
@@ -490,6 +495,7 @@ defmodule Axon.Layers do
       padding: padding,
       input_dilation: strides,
       kernel_dilation: opts[:kernel_dilation],
+      feature_group_size: opts[:feature_group_size],
       channels: opts[:channels]
     )
   end
@@ -1936,6 +1942,13 @@ defmodule Axon.Layers do
   end
 
   @doc false
+  # Internal version of Nx.rename for constructing rename layers
+  deftransform rename(x, opts \\ []) do
+    opts = Keyword.validate!(opts, [:names, mode: :inference])
+    Nx.rename(x, opts[:names])
+  end
+
+  @doc false
   # Internal version of Nx.pad for constructing pad layers without
   # worrying about batch or channel dimensions
   defn pad(x, opts \\ []) do
@@ -2002,7 +2015,8 @@ defmodule Axon.Layers do
   end
 
   @doc ~S"""
-  Functional implementation of a learnable scale layer.
+  Functional implementation of a learnable scale layer (sometimes
+  called LayerScale).
 
   Multiplies the input elementwise by `scale` broadcast along the
   `:channel_index` axis:
@@ -2471,18 +2485,23 @@ defmodule Axon.Layers do
     feature_dims = list_duplicate(0, Nx.rank(input_sequence) - 2)
     mask = get_mask(mask, input_sequence)
 
-    initial_shape =
-      unroll_initial_shape_transform(
+    # One spare step of zeros keeps the slices in the loop body valid for a
+    # sequence of any length, including 0. The loop never reads it.
+    input_sequence = pad_one_step(input_sequence)
+    mask = pad_one_step(mask)
+
+    init_sequence =
+      unroll_initial_zeros(
         cell_fn,
         input_sequence,
         carry,
         mask,
         input_kernel,
         recurrent_kernel,
-        bias
+        bias,
+        time_steps + 1
       )
 
-    init_sequence = Nx.broadcast(0.0, initial_shape)
     t = Nx.tensor(0)
 
     {_, output, carry, _, _, _, _, _} =
@@ -2505,28 +2524,47 @@ defmodule Axon.Layers do
          bias}
       end
 
-    {output, carry}
+    {Nx.slice_along_axis(output, 0, time_steps, axis: 1), carry}
+  end
+
+  # Torchx on Linux rejects padding a tensor with an empty batch axis. An empty
+  # tensor has no values to keep, so the padded result is only zeros.
+  deftransformp pad_one_step(tensor) do
+    if Nx.size(tensor) == 0 do
+      shape = Nx.shape(tensor)
+
+      Nx.broadcast(
+        Nx.tensor(0, type: Nx.type(tensor)),
+        put_elem(shape, 1, elem(shape, 1) + 1),
+        names: Nx.names(tensor)
+      )
+    else
+      padding = [{0, 0, 0}, {0, 1, 0} | List.duplicate({0, 0, 0}, Nx.rank(tensor) - 2)]
+      Nx.pad(tensor, 0, padding)
+    end
   end
 
   deftransformp compute_indices(i, feature_dims) do
     [0, i] ++ feature_dims
   end
 
-  deftransformp unroll_initial_shape_transform(
+  # Zeros for the outputs of `steps` steps. The cell runs on one step of zeros to get
+  # the shape and type of its output, so it does not read the sequence.
+  deftransformp unroll_initial_zeros(
                   cell_fn,
                   inp,
                   carry,
                   mask,
                   inp_kernel,
                   hid_kernel,
-                  bias
+                  bias,
+                  steps
                 ) do
-    seq = Nx.slice_along_axis(inp, 0, 1, axis: 1)
-    seq = Nx.squeeze(seq, axes: [1])
-    mask_token = Nx.slice_along_axis(mask, 0, 1, axis: 1)
-    mask_token = Nx.reshape(mask_token, {Nx.axis_size(seq, 0), 1})
-    {seq, _} = cell_fn.(seq, carry, mask_token, inp_kernel, hid_kernel, bias)
-    Tuple.insert_at(Nx.shape(seq), 1, elem(Nx.shape(inp), 1))
+    step_shape = Tuple.delete_at(Nx.shape(inp), 1)
+    step = Nx.broadcast(Nx.tensor(0, type: Nx.type(inp)), step_shape)
+    mask_token = Nx.broadcast(Nx.tensor(0, type: Nx.type(mask)), {elem(step_shape, 0), 1})
+    {output, _} = cell_fn.(step, carry, mask_token, inp_kernel, hid_kernel, bias)
+    Nx.broadcast(Nx.tensor(0, type: Nx.type(output)), Tuple.insert_at(Nx.shape(output), 1, steps))
   end
 
   @doc """
@@ -2557,8 +2595,20 @@ defmodule Axon.Layers do
     time_steps = elem(Nx.shape(input_sequence), 1)
     mask = get_mask(mask, input_sequence)
 
+    empty_output =
+      unroll_initial_zeros(
+        cell_fn,
+        input_sequence,
+        carry,
+        mask,
+        input_kernel,
+        recurrent_kernel,
+        bias,
+        0
+      )
+
     {carry, outputs} =
-      for t <- 0..(time_steps - 1), reduce: {carry, []} do
+      for t <- 0..(time_steps - 1)//1, reduce: {carry, []} do
         {carry, outputs} ->
           input = Nx.slice_along_axis(input_sequence, t, 1, axis: 1)
           input = Nx.squeeze(input, axes: [1])
@@ -2568,16 +2618,16 @@ defmodule Axon.Layers do
           {output, carry} =
             cell_fn.(input, carry, mask_token, input_kernel, recurrent_kernel, bias)
 
-          {carry, [output | outputs]}
+          {carry, [Nx.new_axis(output, 1) | outputs]}
       end
 
-    {Nx.stack(Enum.reverse(outputs), axis: 1), carry}
+    {Nx.concatenate([empty_output | Enum.reverse(outputs)], axis: 1), carry}
   end
 
   deftransformp get_mask(mask, sequence) do
     case Nx.shape(mask) do
       {} ->
-        Nx.broadcast(mask, {Nx.axis_size(sequence, 0), 1})
+        Nx.broadcast(mask, {Nx.axis_size(sequence, 0), Nx.axis_size(sequence, 1)})
 
       _ ->
         mask

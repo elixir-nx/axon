@@ -5,9 +5,7 @@
 #
 # EXLA is a test-only dependency of Axon, hence MIX_ENV=test.
 #
-# Every measurement runs the same loop for a small and a large number of epochs
-# and reports the marginal cost of an epoch, so that one-off costs (building the
-# model, compiling the loop) are not counted as training time.
+# Each measurement warms up the loop and reports the fastest timed run.
 
 Nx.global_default_backend(EXLA.Backend)
 Logger.configure(level: :warning)
@@ -65,7 +63,7 @@ defmodule LoopFusionBench do
         time
       end
 
-    {Enum.min(times) / (epochs * length(data)), result}
+    {Enum.min(times) / (epochs * length(data)), result.step_state.model_state}
   end
 
   def same?(left, right) do

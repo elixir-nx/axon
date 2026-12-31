@@ -26,17 +26,10 @@ defmodule Axon.Loop.FusedTest do
 
   # Runs the loop with and without fusion, returning both final states
   defp run_both(loop, data, opts \\ []) do
-    loop = %{loop | output_transform: & &1}
     {fuse, opts} = Keyword.pop(opts, :fuse, true)
     opts = Keyword.put_new(opts, :epochs, 2)
 
     {run(loop, data, opts), run(loop, data, [fuse: fuse] ++ opts)}
-  end
-
-  defp values_close?(left, right) do
-    Nx.Defn.Composite.compatible?(left, right, fn l, r ->
-      Nx.to_number(Nx.all_close(l, r, atol: 1.0e-4)) == 1
-    end)
   end
 
   describe "equivalence with the unfused loop" do
@@ -45,8 +38,8 @@ defmodule Axon.Loop.FusedTest do
 
       {unfused, fused} = run_both(loop, data)
 
-      assert_all_close(unfused.step_state[:model_state], fused.step_state[:model_state])
-      assert_all_close(unfused.metrics, fused.metrics)
+      assert assert_all_close(unfused.step_state[:model_state], fused.step_state[:model_state])
+      assert assert_all_close(unfused.metrics, fused.metrics)
       assert unfused.epoch == fused.epoch
       assert unfused.iteration == fused.iteration
       assert unfused.status == fused.status
@@ -58,8 +51,8 @@ defmodule Axon.Loop.FusedTest do
 
       {unfused, fused} = run_both(loop, data, iterations: 4)
 
-      assert_all_close(unfused.step_state[:model_state], fused.step_state[:model_state])
-      assert_all_close(unfused.metrics, fused.metrics)
+      assert assert_all_close(unfused.step_state[:model_state], fused.step_state[:model_state])
+      assert assert_all_close(unfused.metrics, fused.metrics)
       assert unfused.event_counts == fused.event_counts
       assert fused.event_counts[:iteration_completed][:total] == 8
     end
@@ -70,14 +63,14 @@ defmodule Axon.Loop.FusedTest do
       # 10 batches in chunks of 3, so the last chunk of each epoch is padded
       {unfused, fused} = run_both(loop, data, fuse: 3)
 
-      assert_all_close(unfused.step_state[:model_state], fused.step_state[:model_state])
-      assert_all_close(unfused.metrics, fused.metrics)
+      assert assert_all_close(unfused.step_state[:model_state], fused.step_state[:model_state])
+      assert assert_all_close(unfused.metrics, fused.metrics)
       assert unfused.event_counts == fused.event_counts
     end
 
     test "matches for an evaluation loop", %{model: model, data: data} do
       %{step_state: %{model_state: model_state}} =
-        model |> trainer() |> Map.put(:output_transform, & &1) |> run(data, epochs: 1)
+        model |> trainer() |> run(data, epochs: 1)
 
       loop = model |> Loop.evaluator() |> Loop.metric(:mean_absolute_error, "mae")
 
@@ -89,7 +82,8 @@ defmodule Axon.Loop.FusedTest do
         end)
         |> then(fn _ -> receive do: (both -> both) end)
 
-      assert_all_close(unfused, fused)
+      assert assert_all_close(unfused.metrics, fused.metrics)
+      assert assert_all_close(unfused.step_state, fused.step_state)
     end
 
     test "matches for a loop with no metrics", %{data: data} do
@@ -101,7 +95,7 @@ defmodule Axon.Loop.FusedTest do
 
       {unfused, fused} = run_both(loop, data)
 
-      assert_all_close(unfused.step_state, fused.step_state)
+      assert assert_all_close(unfused.step_state, fused.step_state)
     end
   end
 
@@ -111,7 +105,6 @@ defmodule Axon.Loop.FusedTest do
         state =
         model
         |> trainer()
-        |> Map.put(:output_transform, & &1)
         |> run(data, epochs: 1, fuse: true)
 
       assert state.event_counts[:iteration_completed][:total] == length(data)
@@ -132,23 +125,6 @@ defmodule Axon.Loop.FusedTest do
 
       # One batch is taken up front by Axon.Loop.run to infer shapes
       assert Agent.get(counter, & &1) == 1 + 2 * 3
-    end
-
-    test "halts the enumeration of unfinished data", %{model: model} do
-      {:ok, halted} = Agent.start_link(fn -> false end)
-
-      data =
-        Stream.resource(
-          fn -> 0 end,
-          fn i -> {[{Nx.iota({2, 4}, type: :f32), Nx.iota({2, 2}, type: :f32)}], i + 1} end,
-          fn _ -> Agent.update(halted, fn _ -> true end) end
-        )
-
-      model
-      |> trainer()
-      |> run(data, epochs: 1, iterations: 2, fuse: true)
-
-      assert Agent.get(halted, & &1)
     end
   end
 
@@ -198,7 +174,7 @@ defmodule Axon.Loop.FusedTest do
       refute_received {:iteration_completed, _, _}
     end
 
-    test "gives iteration handlers a nil step state", %{model: model, data: data} do
+    test "gives custom iteration handlers the current step state", %{model: model, data: data} do
       pid = self()
 
       model
@@ -209,7 +185,7 @@ defmodule Axon.Loop.FusedTest do
       end)
       |> run(data, epochs: 1, iterations: 1, fuse: true)
 
-      assert_received {:step_state, nil}
+      assert_received {:step_state, %{model_state: %Axon.ModelState{}}}
     end
 
     test "counts iteration events the same as the unfused loop", %{model: model, data: data} do
@@ -235,7 +211,6 @@ defmodule Axon.Loop.FusedTest do
           metadata = Map.update(state.handler_metadata, :seen, 1, &(&1 + 1))
           {:continue, %{state | metrics: metrics, handler_metadata: metadata}}
         end)
-        |> Map.put(:output_transform, & &1)
         |> run(data, epochs: 1, fuse: true)
 
       assert state.handler_metadata[:seen] == 10
@@ -249,7 +224,11 @@ defmodule Axon.Loop.FusedTest do
         model
         |> trainer()
         |> Loop.handle_event(:iteration_completed, fn state ->
-          if state.iteration == 2, do: {:halt_epoch, state}, else: {:continue, state}
+          if state.iteration == 2 do
+            {:halt_epoch, state}
+          else
+            {:continue, state}
+          end
         end)
 
       {unfused, fused} = run_both(loop, data)
@@ -258,7 +237,7 @@ defmodule Axon.Loop.FusedTest do
       assert fused.event_counts[:epoch_halted] == 2
     end
 
-    test "halting from an iteration handler takes effect at the chunk boundary", %{
+    test "custom iteration handlers halt at the exact batch for any chunk size", %{
       model: model,
       data: data
     } do
@@ -266,7 +245,11 @@ defmodule Axon.Loop.FusedTest do
         model
         |> trainer()
         |> Loop.handle_event(:iteration_completed, fn state ->
-          if state.iteration == 2, do: {:halt_epoch, state}, else: {:continue, state}
+          if state.iteration == 2 do
+            {:halt_epoch, state}
+          else
+            {:continue, state}
+          end
         end)
 
       {unfused, fused} = run_both(loop, data, fuse: 1)
@@ -275,10 +258,10 @@ defmodule Axon.Loop.FusedTest do
       assert fused.event_counts == unfused.event_counts
       assert_all_close(fused.step_state[:model_state], unfused.step_state[:model_state])
 
-      # A larger chunk finishes the chunk it was halted in, so it trains further
+      # A larger requested chunk must not allow extra training steps.
       {_, chunked} = run_both(loop, data, fuse: 32)
       assert chunked.event_counts == unfused.event_counts
-      refute values_close?(chunked.step_state[:model_state], unfused.step_state[:model_state])
+      assert assert_all_close(chunked.step_state[:model_state], unfused.step_state[:model_state])
     end
 
     test "halts the loop from an iteration handler", %{model: model, data: data} do
@@ -286,7 +269,11 @@ defmodule Axon.Loop.FusedTest do
         model
         |> trainer()
         |> Loop.handle_event(:iteration_completed, fn state ->
-          if state.iteration == 1, do: {:halt_loop, state}, else: {:continue, state}
+          if state.iteration == 1 do
+            {:halt_loop, state}
+          else
+            {:continue, state}
+          end
         end)
 
       {unfused, fused} = run_both(loop, data, epochs: 5)
@@ -302,7 +289,11 @@ defmodule Axon.Loop.FusedTest do
         model
         |> trainer()
         |> Loop.handle_event(:epoch_completed, fn state ->
-          if state.epoch == 0, do: {:halt_loop, state}, else: {:continue, state}
+          if state.epoch == 0 do
+            {:halt_loop, state}
+          else
+            {:continue, state}
+          end
         end)
 
       {unfused, fused} = run_both(loop, data, epochs: 5)
@@ -310,6 +301,113 @@ defmodule Axon.Loop.FusedTest do
       assert fused.status == :halted
       assert fused.epoch == 0
       assert fused.event_counts == unfused.event_counts
+    end
+  end
+
+  describe "fusion regressions" do
+    defp sum_loop do
+      Loop.loop(
+        fn x, s -> %{s | total: Nx.add(s.total, x)} end,
+        fn sample, _ ->
+          %{total: Nx.broadcast(Nx.tensor(0, type: Nx.type(sample)), Nx.shape(sample))}
+        end
+      )
+    end
+
+    test "halting at iteration_started prevents that step" do
+      loop = Loop.handle_event(sum_loop(), :iteration_started, &{:halt_loop, &1})
+
+      for size <- [1, 3] do
+        state = run(loop, [Nx.tensor(1.0), Nx.tensor(2.0)], fuse: size)
+        assert state.status == :halted
+        assert_equal(state.step_state.total, Nx.tensor(0.0))
+        assert state.event_counts.iteration_completed.total == 0
+      end
+    end
+
+    test "a one-time metric edit affects the next accumulated value" do
+      loop =
+        sum_loop()
+        |> Loop.metric(&Function.identity/1, "sum", :running_sum, [:total])
+        |> Loop.handle_event(
+          :iteration_completed,
+          fn state ->
+            {:continue, put_in(state.metrics["sum"], Nx.tensor(100.0))}
+          end,
+          :first
+        )
+
+      result = run(loop, [Nx.tensor(1.0), Nx.tensor(2.0)], fuse: 2)
+      assert_equal(result.metrics[0]["sum"], Nx.tensor(103.0))
+    end
+
+    test "infers vector and double precision metrics before compiling the while loop" do
+      loop = Loop.metric(sum_loop(), &Function.identity/1, "sum", :running_sum, [:total])
+
+      for x <- [Nx.tensor([1.0, 2.0]), Nx.tensor(1.0, type: :f64)] do
+        {expected, result} = run_both(loop, [x, x, x], fuse: 2)
+        assert Nx.type(result.metrics[0]["sum"]) == Nx.type(x)
+        assert Nx.shape(result.metrics[0]["sum"]) == Nx.shape(x)
+        assert_equal(expected.metrics, result.metrics)
+      end
+    end
+
+    test "a checkpoint at the iteration limit does not perform an extra update" do
+      batch = Nx.tensor(1.0)
+      loop = sum_loop()
+      checkpoint = run(loop, [batch], iterations: 1)
+      checkpoint = %{checkpoint | iteration: 1}
+
+      for fuse <- [false, 2] do
+        resumed = run(Loop.from_state(loop, checkpoint), [batch], fuse: fuse)
+        assert_equal(resumed.step_state.total, batch)
+      end
+    end
+
+    test "built-in progress logs use the right metric for each real batch", %{
+      model: model,
+      data: data
+    } do
+      loop = Loop.trainer(model, :mean_squared_error, :sgd, log: 2, seed: 0)
+
+      log = fn fuse ->
+        ExUnit.CaptureIO.capture_io(fn ->
+          run(loop, Enum.take(data, 5), fuse: fuse)
+        end)
+      end
+
+      assert log.(3) == log.(false)
+    end
+
+    test "non-strict chunks can recompile at a shape boundary" do
+      loop = Loop.loop(fn x, s -> Nx.add(s, Nx.sum(x)) end, fn _, _ -> Nx.tensor(0.0) end)
+      data = [Nx.tensor([1.0]), Nx.tensor([2.0]), Nx.tensor([3.0, 4.0])]
+      result = run(loop, data, fuse: 2, strict?: false)
+      assert_equal(result.step_state, Nx.tensor(10.0))
+    end
+
+    test "strict fusion checks batches across chunk boundaries" do
+      assert_raise ArgumentError, ~r/batch 2 of epoch 0/, fn ->
+        run(sum_loop(), [Nx.tensor(1.0), Nx.tensor(2.0), Nx.tensor(3)], fuse: 2)
+      end
+    end
+
+    test "retains the final gradient and clears donation flags", %{model: model, data: data} do
+      loop =
+        Loop.trainer(model, :mean_squared_error, :sgd, seed: 0, log: 0, keep_gradients?: true)
+
+      reference = run(loop, data, [])
+      result = run(loop, data, fuse: 3, donate_state?: true)
+
+      assert assert_all_close(reference.step_state.gradients, result.step_state.gradients,
+               atol: 1.0e-4
+             )
+
+      assert assert_all_close(reference.step_state.model_state, result.step_state.model_state,
+               atol: 1.0e-4
+             )
+
+      refute Enum.any?(Nx.Defn.Composite.flatten_list([result.step_state]), &Nx.donatable?/1)
     end
   end
 

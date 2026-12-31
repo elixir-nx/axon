@@ -4,8 +4,8 @@
 
 ```elixir
 Mix.install([
-  {:axon, github: "elixir-nx/axon"},
-  {:nx, "~> 0.3.0", github: "elixir-nx/nx", sparse: "nx", override: true}
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"}
 ])
 ```
 
@@ -100,10 +100,10 @@ end
 
 ```elixir
 train_data =
-  Stream.repeatedly(fn ->
-    xs = Nx.random_normal({8, 1})
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {xs, key} = Nx.Random.normal(key, 0, 1, shape: {8, 1})
     ys = Nx.sin(xs)
-    {xs, ys}
+    {{xs, ys}, key}
   end)
 
 {init_fn, predict_fn} = Axon.build(model, mode: :train)
@@ -117,7 +117,7 @@ Axon.Loop.run(loop, train_data, %{}, iterations: 500)
 <!-- livebook:{"output":true} -->
 
 ```
-Epoch: 0, Batch: 500, loss: 0.3053460
+Epoch: 0, Iteration: 500, loss: 0.3053460
 ```
 
 <!-- livebook:{"output":true} -->
@@ -234,11 +234,11 @@ This is useful for constructing loss functions when dealing with multi-output sc
 
 ```elixir
 train_data =
-  Stream.repeatedly(fn ->
-    xs = Nx.random_normal({8, 1})
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {xs, key} = Nx.Random.normal(key, 0, 1, shape: {8, 1})
     y1 = Nx.sin(xs)
     y2 = Nx.cos(xs)
-    {xs, {y1, y2}}
+    {{xs, {y1, y2}}, key}
   end)
 
 shared =
@@ -270,7 +270,7 @@ model
 <!-- livebook:{"output":true} -->
 
 ```
-Epoch: 0, Batch: 1000, loss: 0.1098235
+Epoch: 0, Iteration: 1000, loss: 0.1098235
 ```
 
 <!-- livebook:{"output":true} -->
@@ -341,6 +341,71 @@ Epoch: 0, Batch: 1000, loss: 0.1098235
 }
 ```
 
+## Using custom objectives in training loops
+
+A two-argument loss receives targets and predictions. A three-argument loss also receives the batch inputs, which is useful for sample weights. Both forms can be evaluated on validation data.
+
+Use an objective when you need to run the model several times or read its parameters directly. For example, a contrastive objective can compare embeddings from two forward passes, and a regularized objective can penalize large weights. Both `Axon.Loop.trainer/3` and `Axon.Loop.train_step/3` accept an objective with the following signature.
+
+<!-- livebook:{"force_markdown":true} -->
+
+```elixir
+objective(
+  forward_fn :: (model_state, inputs -> %{prediction: term, state: term}),
+  model_state :: Axon.ModelState.t(),
+  inputs :: tensor | container(tensor),
+  targets :: tensor | container(tensor)
+) :: {loss :: scalar, %{prediction: term, state: term}}
+```
+
+`forward_fn` is the model's forward function in training mode, so you never have to build the model yourself or remember to pass `mode: :train`. `model_state` is the state being trained; the training step differentiates the returned loss with respect to it, which means any parameter you read from `model_state.data` inside the objective is differentiated too. The objective returns the unscaled loss along with the forward output to use as the prediction. The output must be a map with `:prediction` and `:state` keys, which is exactly what `forward_fn` returns, so the common case is `{loss, forward_fn.(model_state, inputs)}`. `:prediction` becomes `y_pred` in the step state for metrics and `:state` is the updated state of stateful layers such as batch normalization. When the objective runs the model more than once, return whichever output you want to treat as the prediction.
+
+For example, the following objective adds an L2 penalty on the kernel of the first layer to a mean squared error loss:
+
+```elixir
+train_data =
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {xs, key} = Nx.Random.normal(key, 0, 1, shape: {8, 1})
+    {{xs, Nx.sin(xs)}, key}
+  end)
+
+model =
+  Axon.input("data")
+  |> Axon.dense(8, name: "dense_0")
+  |> Axon.relu()
+  |> Axon.dense(1, name: "dense_1")
+
+objective = fn forward_fn, model_state, inputs, targets ->
+  %{prediction: y_pred} = output = forward_fn.(model_state, inputs)
+
+  penalty = model_state.data["dense_0"]["kernel"] |> Nx.pow(2) |> Nx.sum()
+  loss = Axon.Losses.mean_squared_error(targets, y_pred, reduction: :mean)
+
+  {Nx.add(loss, Nx.multiply(1.0e-3, penalty)), output}
+end
+
+model
+|> Axon.Loop.trainer(objective, :sgd)
+|> Axon.Loop.run(train_data, Axon.ModelState.empty(), iterations: 1000)
+```
+
+Objectives run inside the compiled training step, so an anonymous objective must use `Nx` functions on tensors (`Nx.add/2` rather than `+`), or you can write it as a `defn` and pass `&MyModule.objective/4`. Here is an objective which runs the model twice and pulls the embeddings of two views of the same input together:
+
+<!-- livebook:{"force_markdown":true} -->
+
+```elixir
+objective = fn forward_fn, model_state, %{"input" => anchor, "positive" => positive}, _targets ->
+  %{prediction: anchor_embedding} = output = forward_fn.(model_state, anchor)
+  %{prediction: positive_embedding} = forward_fn.(model_state, positive)
+
+  loss = Nx.mean(Nx.pow(Nx.subtract(anchor_embedding, positive_embedding), 2))
+
+  {loss, output}
+end
+```
+
+An objective can use information unavailable to the evaluator, so `Axon.Loop.validate/4` omits `validation_loss` for objectives. Metrics you register with `Axon.Loop.metric/5` keep their transforms and accumulators. Make sure they work with the model’s inference output, which may differ from the prediction returned by the objective.
+
 ## Using custom optimizers in training loops
 
 As you might expect, it's also possible to customize the optimizer passed to `Axon.Loop.trainer/3`. If you read the `Polaris.Updates` documentation, you'll learn that optimizers are actually represented as the tuple `{init_fn, update_fn}` where `init_fn` initializes optimizer state from model state and `update_fn` scales gradients from optimizer state, gradients, and model state.
@@ -351,10 +416,10 @@ When you specify an optimizer as an atom in `Axon.Loop.trainer/3`, it maps direc
 
 ```elixir
 train_data =
-  Stream.repeatedly(fn ->
-    xs = Nx.random_normal({8, 1})
+  Stream.unfold(Nx.Random.key(42), fn key ->
+    {xs, key} = Nx.Random.normal(key, 0, 1, shape: {8, 1})
     ys = Nx.sin(xs)
-    {xs, ys}
+    {{xs, ys}, key}
   end)
 
 model =
@@ -375,7 +440,7 @@ model
 <!-- livebook:{"output":true} -->
 
 ```
-Epoch: 0, Batch: 1000, loss: 0.0992607
+Epoch: 0, Iteration: 1000, loss: 0.0992607
 ```
 
 <!-- livebook:{"output":true} -->

@@ -75,7 +75,7 @@ model =
 
 {init_fn, predict_fn} = Axon.build(model, compiler: EXLA)
 
-params = init_fn.(Nx.template({1, 784}, :f32), %{})
+params = init_fn.(Nx.template({1, 784}, :f32), Axon.ModelState.empty())
 predict_fn.(params, input)
 ```
 
@@ -100,7 +100,7 @@ model =
   |> Axon.dense(128)
   |> Axon.dense(10, activation: :softmax)
 
-model_state =
+%Axon.Loop.State{step_state: %{model_state: model_state}} =
   model
   |> Axon.Loop.trainer(:categorical_cross_entropy, Polaris.Optimizers.adamw(0.005))
   |> Axon.Loop.metric(:accuracy)
@@ -125,7 +125,7 @@ Then add Axon to your dependencies:
 ```elixir
 def deps do
   [
-    {:axon, "~> 0.6"}
+    {:axon, "~> 0.9"}
   ]
 end
 ```
@@ -135,8 +135,8 @@ You'll also likely want to include an `Nx` compiler such as `EXLA` for any pract
 ```elixir
 def deps do
   [
-    {:axon, "~> 0.6"},
-    {:exla, "~> 0.6"},
+    {:axon, "~> 0.9"},
+    {:exla, "~> 1.0"},
   ]
 end
 ```
