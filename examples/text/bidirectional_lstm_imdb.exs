@@ -38,12 +38,10 @@
 #
 # against Keras' published 0.9151 / 0.2263 / 0.8428 / 0.3650.
 
-# Axon currently tracks Nx main (see mix.exs), so EXLA must come from
-# the same checkout — a hex EXLA would pull hex Nx and diverge.
 Mix.install([
-  {:axon, path: Path.expand("../..", __DIR__)},
-  {:nx, github: "elixir-nx/nx", sparse: "nx", override: true},
-  {:exla, github: "elixir-nx/nx", sparse: "exla", override: true}
+  {:axon, "~> 0.9"},
+  {:nx, "~> 1.0"},
+  {:exla, "~> 1.0"}
 ])
 
 Nx.global_default_backend(EXLA.Backend)
@@ -204,8 +202,7 @@ val_data = batched.(x_val, y_val, false, val_batch_size)
 
 merge = fn forward, backward -> Nx.concatenate([forward, backward], axis: -1) end
 
-# Keras' LSTM starts from a zero state; Axon's default is a random draw.
-lstm = fn x -> Axon.lstm(x, 64, recurrent_initializer: :zeros) end
+lstm = fn x -> Axon.lstm(x, 64) end
 
 model =
   Axon.input("sequence", shape: {nil, maxlen})
