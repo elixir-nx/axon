@@ -49,7 +49,7 @@ defmodule Axon.Loop do
 
       %Axon.Loop.State{
         epoch: integer(),
-        max_epoch: integer(),
+        max_epoch: non_neg_integer() | :infinity,
         iteration: integer(),
         max_iteration: integer(),
         metrics: map(string(), container()),
@@ -486,11 +486,16 @@ defmodule Axon.Loop do
 
       %{prediction: preds, state: updated_state} = model_out
 
+      {count, state} = Map.pop(state, :epoch_iteration, i)
+
       new_loss =
         loss
-        |> Nx.multiply(i)
+        |> Nx.multiply(count)
         |> Nx.add(batch_loss)
-        |> Nx.divide(Nx.add(i, 1))
+        |> Nx.divide(Nx.add(count, 1))
+
+      # A non-finite loss from the previous epoch must not survive a reset.
+      new_loss = Nx.select(Nx.equal(count, 0), batch_loss, new_loss)
 
       new_model_state = Axon.ModelState.update(model_state, updated_parameters, updated_state)
 
@@ -1809,6 +1814,20 @@ defmodule Axon.Loop do
   `init_state/0` will never execute, and instead the initial step state
   of `%{foo: 2, bar: 3}` will be used.
   """
+  def from_state(%Loop{} = loop, %State{epoch_snapshot?: true} = state) do
+    # A stream exposes the completed epoch, while run/4 resumes at the next one.
+    next = %{
+      state
+      | epoch: state.epoch + 1,
+        iteration: 0,
+        metrics: %{state.epoch => state.metrics},
+        status: nil,
+        epoch_snapshot?: false
+    }
+
+    from_state(loop, next)
+  end
+
   def from_state(%Loop{} = loop, %State{} = state) do
     %{loop | attached_state: state}
   end
@@ -1863,6 +1882,33 @@ defmodule Axon.Loop do
   end
 
   @doc """
+  Returns a lazy stream of completed epochs as `Axon.Loop.State` snapshots.
+
+      loop
+      |> Axon.Loop.stream(train_data)
+      |> Enum.take(10)
+
+  Each enumeration initializes the loop on demand. By default `:epochs` is
+  `:infinity`. Pass a non-negative integer to bound the number of attempted
+  epochs. A consumer such as `Enum.take/2` bounds only the number emitted.
+  If every epoch is skipped, an unbounded stream never yields a value.
+
+  Each snapshot has the zero-based `:epoch` just completed, the accumulated
+  `:step_state`, and only that epoch's `:metrics` and `:times`. Pass a snapshot
+  to `from_state/2` to resume at the next epoch.
+
+  An epoch halted with `:halt_epoch` is skipped. A `:halt_loop` from an
+  `:epoch_completed` handler emits that epoch with `status: :halted` and
+  ends the stream. A halt before completion ends it without a partial epoch.
+
+  Other options are as in `run/4`, except that `donate_state?: true` is
+  unsupported because later steps could invalidate earlier snapshots.
+  """
+  def stream(loop, data, init_state \\ %{}, opts \\ []) do
+    loop_stream(loop, data, init_state, opts, :stream)
+  end
+
+  @doc """
   Runs the given loop on data with the given options.
 
   `loop` must be a valid Axon.Loop struct built from one of the
@@ -1879,8 +1925,8 @@ defmodule Axon.Loop do
 
   ## Options
 
-    * `:epochs` - max epochs to run loop for. Must be non-negative integer.
-      Defaults to `1`.
+    * `:epochs` - max epochs to run loop for. Must be a non-negative integer
+      or `:infinity`. Defaults to `1`. An infinite run requires a handler to halt it.
 
     * `:iterations` - max iterations to run each epoch. Must be non-negative
       integer. Defaults to `-1` or no max iterations.
@@ -1973,7 +2019,24 @@ defmodule Axon.Loop do
   `Nx.Defn.Evaluator`, ignore the mark and the loop behaves as it did before.
   """
   def run(loop, data, init_state \\ %{}, opts \\ []) do
-    {max_epochs, opts} = Keyword.pop(opts, :epochs, 1)
+    loop |> loop_stream(data, init_state, opts, :run) |> Enum.fetch!(0)
+  end
+
+  defp loop_stream(loop, data, init_state, opts, mode) do
+    default_epochs =
+      if mode == :stream do
+        :infinity
+      else
+        1
+      end
+
+    {max_epochs, opts} = Keyword.pop(opts, :epochs, default_epochs)
+
+    unless max_epochs == :infinity or (is_integer(max_epochs) and max_epochs >= 0) do
+      raise ArgumentError,
+            "expected :epochs to be a non-negative integer or :infinity, got #{inspect(max_epochs)}"
+    end
+
     {max_iterations, opts} = Keyword.pop(opts, :iterations, -1)
     {jit_compile?, opts} = Keyword.pop(opts, :jit_compile?, true)
     {strict?, opts} = Keyword.pop(opts, :strict?, true)
@@ -1986,13 +2049,50 @@ defmodule Axon.Loop do
       Logger.debug("Forwarding options: #{inspect(jit_opts)} to JIT compiler")
     end
 
-    %Loop{
-      step: step_fn,
-      handlers: handler_fns,
-      metrics: metric_fns
-    } = loop
+    if mode == :stream and donate_state? do
+      raise ArgumentError, "donate_state?: true would invalidate earlier stream snapshots"
+    end
 
-    chunk_size = fusion_size(fuse, jit_compile?, handler_fns)
+    config = %{
+      mode: mode,
+      handlers: loop.handlers,
+      data: data,
+      debug?: debug?,
+      gc?: force_garbage_collection?,
+      donate?: donate_state?,
+      chunk_size: fusion_size(fuse, jit_compile?, loop.handlers)
+    }
+
+    # Both modes share the epoch transitions. Only run/4 emits a single final state.
+    Stream.resource(
+      fn ->
+        init_epochs(
+          loop,
+          config,
+          init_state,
+          max_epochs,
+          max_iterations,
+          jit_compile?,
+          strict?,
+          jit_opts
+        )
+      end,
+      &next_epoch/1,
+      fn _ -> :ok end
+    )
+  end
+
+  defp init_epochs(
+         loop,
+         config,
+         init_state,
+         max_epochs,
+         max_iterations,
+         jit_compile?,
+         strict?,
+         jit_opts
+       ) do
+    %{data: data, debug?: debug?} = config
 
     sample_data =
       case Enum.take(data, 1) do
@@ -2024,114 +2124,145 @@ defmodule Axon.Loop do
         )
       end)
 
-    epoch_start = loop_state.epoch
-    epoch_end = max_epochs + epoch_start - 1
-
     if debug? do
       Logger.debug("Axon.Loop finished initializing loop state in #{us_to_ms(time)}ms")
     end
 
-    zero_metrics = Map.new(metric_fns, fn {k, _} -> {k, Nx.tensor(0, type: :f32)} end)
-
-    final_metrics_map = loop_state.metrics
-    loop_state = %{loop_state | metrics: zero_metrics}
-
-    {status, final_metrics_map, %State{} = state} =
-      case fire_event(:started, handler_fns, loop_state, debug?) do
-        {:halt_epoch, state} ->
-          {:halted, final_metrics_map, state}
-
-        {:halt_loop, state} ->
-          {:halted, final_metrics_map, state}
-
-        {:continue, state} ->
-          batch_fn =
-            {:non_compiled, build_batch_fn(step_fn, metric_fns), jit_compile?, strict?, jit_opts}
-
-          Enum.reduce_while(
-            epoch_start..epoch_end//1,
-            {batch_fn, final_metrics_map, state},
-            fn epoch, {batch_fn, final_metrics_map, %State{} = loop_state} ->
-              case fire_event(:epoch_started, handler_fns, loop_state, debug?) do
-                {:halt_epoch, state} ->
-                  halt_epoch(handler_fns, batch_fn, final_metrics_map, state, debug?)
-
-                {:halt_loop, state} ->
-                  {:halt, {final_metrics_map, state}}
-
-                {:continue, state} ->
-                  if debug? do
-                    Logger.debug("Axon.Loop started running epoch #{epoch}")
-                  end
-
-                  {time, status_batch_fn_and_state} =
-                    :timer.tc(&run_epoch/8, [
-                      batch_fn,
-                      handler_fns,
-                      state,
-                      data,
-                      debug?,
-                      force_garbage_collection?,
-                      donate_state?,
-                      chunk_size
-                    ])
-
-                  if debug? do
-                    Logger.debug("Axon.Loop finished running epoch in #{us_to_ms(time)} ms")
-                  end
-
-                  case status_batch_fn_and_state do
-                    {:halt_epoch, batch_fn, state} ->
-                      halt_epoch(handler_fns, batch_fn, final_metrics_map, state, debug?)
-
-                    {:halt_loop, _, state} ->
-                      {:halt, {final_metrics_map, state}}
-
-                    {:continue, batch_fn, state} ->
-                      new_loop_state = put_in(state.times[epoch], time)
-
-                      case fire_event(:epoch_completed, handler_fns, new_loop_state, debug?) do
-                        {:halt_epoch, state} ->
-                          halt_epoch(handler_fns, batch_fn, final_metrics_map, state, debug?)
-
-                        {:halt_loop, state} ->
-                          {:halt, {final_metrics_map, state}}
-
-                        {:continue, %State{} = state} ->
-                          {:cont,
-                           {batch_fn, Map.put(final_metrics_map, epoch, state.metrics),
-                            %State{
-                              state
-                              | epoch: epoch + 1,
-                                metrics: typed_zeros(batch_fn, zero_metrics),
-                                iteration: 0,
-                                max_iteration: state.max_iteration
-                            }}}
-                      end
-                  end
-              end
-            end
-          )
-          |> case do
-            {final_metrics_map, state} -> {:halted, final_metrics_map, state}
-            {_batch_fn, final_metrics_map, state} -> {:completed, final_metrics_map, state}
-          end
+    zeros = Map.new(loop.metrics, fn {k, _} -> {k, Nx.tensor(0, type: :f32)} end)
+    # Only run/4 collects a history. A stream can run indefinitely.
+    history =
+      if config.mode == :run do
+        loop_state.metrics
       end
 
-    # Fill in epochs in case it was halted. It is a no-op otherwise.
-    final_metrics_map =
-      Enum.reduce(
-        state.epoch..epoch_end//1,
-        final_metrics_map,
-        &Map.put(&2, &1, zero_metrics)
-      )
+    state = %{loop_state | metrics: zeros, status: nil}
+    cache = {:non_compiled, build_batch_fn(loop), jit_compile?, strict?, jit_opts}
 
-    step_state = maybe_clear_donatable_marks(state.step_state, donate_state?)
+    acc = %{
+      config: config,
+      cache: cache,
+      zeros: zeros,
+      history: history,
+      state: state,
+      limit: state.max_epoch
+    }
 
-    %State{state | step_state: step_state, metrics: final_metrics_map, status: status}
+    case fire_event(:started, config.handlers, state, debug?) do
+      {:continue, state} -> %{acc | state: state}
+      {_, state} -> {:finish, acc, state, :halted}
+    end
   end
 
-  ## Helpers
+  defp next_epoch(:stop), do: {:halt, :stop}
+
+  defp next_epoch({:finish, acc, state, status}), do: finish(acc, state, status)
+
+  defp next_epoch(%{state: state, limit: limit} = acc)
+       when is_integer(limit) and state.epoch >= limit do
+    finish(acc, state, :completed)
+  end
+
+  defp next_epoch(%{config: config, state: state} = acc) do
+    case fire_event(:epoch_started, config.handlers, state, config.debug?) do
+      {:halt_epoch, state} ->
+        halt_epoch(acc, state)
+
+      {:halt_loop, state} ->
+        finish(acc, state, :halted)
+
+      {:continue, state} ->
+        if config.debug? do
+          Logger.debug("Axon.Loop started running epoch #{state.epoch}")
+        end
+
+        {time, {status, cache, state}} =
+          :timer.tc(&run_epoch/8, [
+            acc.cache,
+            config.handlers,
+            state,
+            config.data,
+            config.debug?,
+            config.gc?,
+            config.donate?,
+            config.chunk_size
+          ])
+
+        if config.debug? do
+          Logger.debug("Axon.Loop finished running epoch in #{us_to_ms(time)} ms")
+        end
+
+        acc = %{acc | cache: cache}
+
+        case status do
+          :halt_epoch -> halt_epoch(acc, state)
+          :halt_loop -> finish(acc, state, :halted)
+          :continue -> complete_epoch(acc, state, time)
+        end
+    end
+  end
+
+  defp complete_epoch(%{config: config} = acc, state, time) do
+    times =
+      if config.mode == :run do
+        Map.put(state.times, state.epoch, time)
+      else
+        %{state.epoch => time}
+      end
+
+    case fire_event(:epoch_completed, config.handlers, %{state | times: times}, config.debug?) do
+      {:halt_epoch, state} ->
+        halt_epoch(acc, state)
+
+      {status, state} ->
+        acc = remember_epoch(acc, state)
+
+        case status do
+          :continue ->
+            {snapshot(acc, state), advance_epoch(acc, state)}
+
+          :halt_loop ->
+            {snapshot(acc, %{state | status: :halted}), {:finish, acc, state, :halted}}
+        end
+    end
+  end
+
+  defp remember_epoch(%{history: nil} = acc, _state), do: acc
+
+  defp remember_epoch(acc, state),
+    do: %{acc | history: Map.put(acc.history, state.epoch, state.metrics)}
+
+  defp snapshot(%{history: nil}, state), do: [%{state | epoch_snapshot?: true}]
+  defp snapshot(_, _), do: []
+
+  defp advance_epoch(acc, state) do
+    zeros = typed_zeros(acc.cache, acc.zeros)
+    %{acc | state: %{state | epoch: state.epoch + 1, iteration: 0, metrics: zeros}}
+  end
+
+  defp halt_epoch(%{config: config} = acc, state) do
+    case fire_event(:epoch_halted, config.handlers, state, config.debug?) do
+      {:halt_loop, state} -> finish(acc, state, :halted)
+      {:halt_epoch, state} -> {[], advance_epoch(remember_epoch(acc, state), state)}
+      {:continue, state} -> {[], advance_epoch(acc, state)}
+    end
+  end
+
+  defp finish(%{history: nil}, _, _), do: {:halt, :stop}
+
+  defp finish(acc, %State{} = state, status) do
+    history =
+      case acc.limit do
+        :infinity ->
+          acc.history
+
+        limit ->
+          zeros = typed_zeros(acc.cache, acc.zeros)
+          Enum.reduce(state.epoch..(limit - 1)//1, acc.history, &Map.put_new(&2, &1, zeros))
+      end
+
+    step_state = maybe_clear_donatable_marks(state.step_state, acc.config.donate?)
+    {[%State{state | step_state: step_state, metrics: history, status: status}], :stop}
+  end
 
   defp init_loop_state(
          loop,
@@ -2175,7 +2306,13 @@ defmodule Axon.Loop do
               step_state
           end
 
-        %{state | max_epoch: max_epochs + state.epoch, step_state: step_state}
+        limit =
+          case max_epochs do
+            :infinity -> :infinity
+            count -> count + state.epoch
+          end
+
+        %{state | max_epoch: limit, step_state: step_state}
 
       nil ->
         step_state = maybe_jit(loop.init, [sample_data, init_state], jit_compile?, jit_opts)
@@ -2562,28 +2699,19 @@ defmodule Axon.Loop do
     %{state | event_counts: Map.update(event_counts, event, 1, fn x -> x + 1 end)}
   end
 
-  # Halts an epoch during looping
-  defp halt_epoch(handler_fns, batch_fn, final_metrics_map, loop_state, debug?) do
-    case fire_event(:epoch_halted, handler_fns, loop_state, debug?) do
-      {:halt_epoch, %State{epoch: epoch, metrics: metrics} = state} ->
-        final_metrics_map = Map.put(final_metrics_map, epoch, metrics)
-        {:cont, {batch_fn, final_metrics_map, %State{state | epoch: epoch + 1, iteration: 0}}}
-
-      {:halt_loop, state} ->
-        {:halt, {final_metrics_map, state}}
-
-      {:continue, state} ->
-        {:cont, {batch_fn, final_metrics_map, state}}
-    end
-  end
-
   # Builds the overall batch step function from the given
   # step function and metrics. We need to run both step and metric
   # functions from within here to ensure they can be JIT compiled
   # if that's desired
-  defp build_batch_fn(step_fn, metric_fns) do
+  defp build_batch_fn(%Loop{step: step_fn, keep_gradients?: keep?, metrics: metric_fns}) do
     fn data, iter, pstate, metrics ->
-      new_step_state = step_fn.(data, pstate)
+      new_step_state =
+        if is_boolean(keep?) do
+          # Trainer loss is an epoch average. The optimizer step count stays cumulative.
+          step_fn.(data, Map.put(pstate, :epoch_iteration, iter))
+        else
+          step_fn.(data, pstate)
+        end
 
       new_metrics =
         metrics

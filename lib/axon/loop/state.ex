@@ -13,7 +13,7 @@ defmodule Axon.Loop.State do
 
       %State{
         epoch: integer(),
-        max_epoch: integer(),
+        max_epoch: integer() | :infinity,
         iteration: integer(),
         max_iteration: integer(),
         metrics: map(string(), container()),
@@ -26,7 +26,8 @@ defmodule Axon.Loop.State do
   Defaults to 0.
 
   `max_epoch` is the maximum number of epochs the loop should run
-  for. Defaults to 1.
+  for. Defaults to 1. It is `:infinity` for unbounded loops, such as
+  those created with `Axon.Loop.stream/4`.
 
   `iteration` is the current iteration of the inner loop. In supervised
   settings, this will be the current batch. Defaults to 0.
@@ -50,6 +51,9 @@ defmodule Axon.Loop.State do
   `event_counts` is a metadata field which stores information about the number
   of times each event has been fired. This is useful when creating custom filters.
 
+  `epoch_snapshot?` marks completed epochs emitted by `Axon.Loop.stream/4`.
+  These states resume at the next epoch.
+
   `status` refers to the loop state status after the loop has executed. You can
   use this to determine if the loop ran to completion or if it was halted early.
   """
@@ -57,6 +61,7 @@ defmodule Axon.Loop.State do
   defstruct [
     :step_state,
     :status,
+    epoch_snapshot?: false,
     handler_metadata: %{},
     epoch: 0,
     max_epoch: 1,
