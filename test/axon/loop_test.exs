@@ -543,7 +543,7 @@ defmodule Axon.LoopTest do
       restored = old |> Loop.serialize_state() |> Loop.deserialize_state()
       resumed = Loop.run(Loop.from_state(loop, restored), [batch, batch], Axon.ModelState.empty())
 
-      assert_equal(resumed.step_state.i, Nx.tensor(3))
+      assert_equal(resumed.step_state.i, Nx.u64(3))
       assert map_size(resumed.step_state.loss_scale_state) == 2
     end
 
@@ -820,7 +820,8 @@ defmodule Axon.LoopTest do
                loss_scale_state: _
              } = state
 
-      assert_equal(i, Nx.tensor(0))
+      assert Nx.type(i) == {:u, 64}
+      assert_equal(i, Nx.u64(0))
       assert Nx.shape(y_true) == {2, 1}
       assert Nx.shape(y_pred) == {2, 1}
       assert_equal(loss, Nx.tensor(0.0))
@@ -828,7 +829,8 @@ defmodule Axon.LoopTest do
       first = step_fn.({x, y}, state)
       last = Enum.reduce(1..4, first, fn _, state -> step_fn.({x, y}, state) end)
 
-      assert_equal(last.i, Nx.tensor(5))
+      assert Nx.type(last.i) == {:u, 64}
+      assert_equal(last.i, Nx.u64(5))
       assert Nx.shape(last.y_pred) == {2, 1}
       assert Nx.to_number(last.loss) < Nx.to_number(first.loss)
     end
@@ -1033,6 +1035,319 @@ defmodule Axon.LoopTest do
         assert %Axon.ModelState.SharedParameter{} =
                  trained.step_state.model_state.data["b"]["kernel"]
       end)
+    end
+  end
+
+  describe "keep_gradients?" do
+    defp gradients_model do
+      Axon.input("input", shape: {nil, 1}) |> Axon.dense(1, name: "dense", use_bias: false)
+    end
+
+    defp gradients_batch do
+      {Nx.tensor([[1.0], [2.0]]), Nx.tensor([[0.0], [0.0]])}
+    end
+
+    # Asserts every leaf of the init template has the shape and type of the
+    # corresponding leaf of the step output. This is what strict compilation
+    # in `Axon.Loop.run/4` requires of the step state.
+    defp assert_same_template(template, output) do
+      template_leaves = Nx.Defn.Composite.flatten_list([template])
+      output_leaves = Nx.Defn.Composite.flatten_list([output])
+      assert length(template_leaves) == length(output_leaves)
+
+      for {leaf, expected} <- Enum.zip(template_leaves, output_leaves) do
+        assert Nx.shape(leaf) == Nx.shape(expected)
+        assert Nx.type(leaf) == Nx.type(expected)
+      end
+    end
+
+    defp grad_norm(grads) do
+      grads
+      |> Nx.Defn.Composite.reduce(Nx.tensor(0.0), fn g, acc ->
+        Nx.add(acc, Nx.sum(Nx.pow(g, 2)))
+      end)
+      |> Nx.sqrt()
+    end
+
+    test "train_step/4 does not add gradients to the step state by default" do
+      model = gradients_model()
+      batch = gradients_batch()
+
+      {init_fn, step_fn} = Axon.Loop.train_step(model, :mean_squared_error, :sgd)
+
+      state = init_fn.(batch, Axon.ModelState.empty())
+      refute Map.has_key?(state, :gradients)
+
+      state = step_fn.(batch, state)
+      refute Map.has_key?(state, :gradients)
+    end
+
+    for {before_resume, after_resume} <- [
+          {false, true},
+          {true, false},
+          {true, true},
+          {false, false}
+        ] do
+      test "resumes a checkpoint with keep_gradients? from #{before_resume} to #{after_resume}" do
+        model =
+          Axon.input("input")
+          |> Axon.dense(1, name: "dense", use_bias: false, kernel_initializer: :ones)
+
+        trainer = fn keep? ->
+          Loop.trainer(model, :mean_squared_error, Polaris.Optimizers.sgd(learning_rate: 0.1),
+            keep_gradients?: keep?,
+            log: 0
+          )
+        end
+
+        batch = gradients_batch()
+
+        checkpoint =
+          trainer.(unquote(before_resume))
+          |> Loop.run([batch])
+          |> Loop.serialize_state()
+          |> Loop.deserialize_state()
+
+        # Two batches exercise reuse of the strictly compiled step.
+        result =
+          trainer.(unquote(after_resume))
+          |> Loop.from_state(checkpoint)
+          |> Loop.handle_event(:started, fn state ->
+            if unquote(after_resume) do
+              expected =
+                if unquote(before_resume) do
+                  5.0
+                else
+                  0.0
+                end
+
+              assert_all_close(
+                state.step_state.gradients["dense"]["kernel"],
+                Nx.tensor([[expected]])
+              )
+            else
+              refute Map.has_key?(state.step_state, :gradients)
+            end
+
+            {:continue, state}
+          end)
+          |> Loop.run([batch, batch])
+
+        state = result.step_state
+        assert Nx.type(state.i) == {:u, 64}
+        assert_equal(state.i, Nx.u64(3))
+        assert_all_close(state.model_state.data["dense"]["kernel"], Nx.tensor([[0.125]]))
+
+        if unquote(after_resume) do
+          assert_all_close(state.gradients["dense"]["kernel"], Nx.tensor([[1.25]]))
+        else
+          refute Map.has_key?(state, :gradients)
+        end
+      end
+    end
+
+    test "resuming with gradients infers the backward pass type for mixed precision" do
+      policy =
+        Axon.MixedPrecision.create_policy(
+          params: {:bf, 16},
+          compute: {:bf, 16},
+          output: {:bf, 16}
+        )
+
+      model = Axon.MixedPrecision.apply_policy(gradients_model(), policy)
+      {x, y} = gradients_batch()
+      batch = {Nx.as_type(x, :bf16), Nx.as_type(y, :bf16)}
+
+      checkpoint =
+        model
+        |> Loop.trainer(:mean_squared_error, :sgd, loss_scale: :static, log: 0)
+        |> Loop.run([batch])
+
+      result =
+        model
+        |> Loop.trainer(:mean_squared_error, :sgd,
+          loss_scale: :static,
+          keep_gradients?: true,
+          log: 0
+        )
+        |> Loop.from_state(checkpoint)
+        |> Loop.run([batch, batch])
+
+      assert Nx.type(result.step_state.model_state.data["dense"]["kernel"]) == {:bf, 16}
+      assert Nx.type(result.step_state.gradients["dense"]["kernel"]) == {:f, 32}
+    end
+
+    test "train_step/4 returns the gradients the optimizer received" do
+      model = gradients_model()
+      {x, y} = batch = gradients_batch()
+
+      {init_fn, step_fn} =
+        Axon.Loop.train_step(
+          model,
+          :mean_squared_error,
+          Polaris.Optimizers.sgd(learning_rate: 0.1),
+          keep_gradients?: true
+        )
+
+      state = init_fn.(batch, Axon.ModelState.empty())
+      kernel = state.model_state.data["dense"]["kernel"]
+
+      assert %{"dense" => %{"kernel" => init_grad}} = state.gradients
+      assert map_size(state.gradients) == 1
+      assert_equal(init_grad, Nx.broadcast(0.0, {1, 1}))
+      assert Nx.shape(init_grad) == Nx.shape(kernel)
+      assert Nx.type(init_grad) == Nx.type(kernel)
+
+      new_state = step_fn.(batch, state)
+      new_kernel = new_state.model_state.data["dense"]["kernel"]
+
+      assert %{"dense" => %{"kernel" => grad}} = new_state.gradients
+      assert map_size(new_state.gradients) == 1
+
+      # loss = mean((w * x)^2) with x = [1, 2] is 2.5 * w^2, so the gradient
+      # is 5 * w, and plain SGD applies w - lr * grad.
+      assert_all_close(grad, Nx.multiply(kernel, 5.0))
+      assert_all_close(grad, Nx.divide(Nx.subtract(kernel, new_kernel), 0.1))
+      assert_equal(new_state.y_true, y)
+      assert_equal(Nx.shape(new_state.y_pred), Nx.shape(x))
+
+      assert_same_template(state.gradients, new_state.gradients)
+    end
+
+    test "train_step/4 keeps gradients only for trainable parameters" do
+      model =
+        Axon.input("input", shape: {nil, 1})
+        |> Axon.dense(2, name: "dense_0")
+        |> Axon.dense(1, name: "dense_1")
+
+      batch = gradients_batch()
+
+      # Freeze from within the model's init so the frozen parameters reach
+      # the step through the model state it initializes.
+      {model_init_fn, model_apply_fn} = Axon.build(model, mode: :train)
+
+      frozen_init_fn = fn inp, init_state ->
+        model_init_fn.(inp, init_state)
+        |> Axon.ModelState.freeze(fn [layer | _] -> layer == "dense_0" end)
+      end
+
+      {init_fn, step_fn} =
+        Axon.Loop.train_step({frozen_init_fn, model_apply_fn}, :mean_squared_error, :sgd,
+          keep_gradients?: true
+        )
+
+      state = init_fn.(batch, Axon.ModelState.empty())
+      assert Map.keys(state.gradients) == ["dense_1"]
+      assert Map.keys(state.gradients["dense_1"]) == ["bias", "kernel"]
+
+      new_state = step_fn.(batch, state)
+      assert Map.keys(new_state.gradients) == ["dense_1"]
+      assert Map.keys(new_state.gradients["dense_1"]) == ["bias", "kernel"]
+
+      assert_same_template(state.gradients, new_state.gradients)
+      assert_equal(new_state.model_state.data["dense_0"], state.model_state.data["dense_0"])
+    end
+
+    test "train_step/4 keeps unscaled gradients under loss scaling" do
+      model = gradients_model()
+      {x, _} = batch = gradients_batch()
+
+      {model_init_fn, _} = Axon.build(model)
+      model_state = model_init_fn.(x, Axon.ModelState.empty())
+
+      run = fn loss_scale ->
+        {init_fn, step_fn} =
+          Axon.Loop.train_step(model, :mean_squared_error, :sgd,
+            keep_gradients?: true,
+            loss_scale: loss_scale
+          )
+
+        state = init_fn.(batch, Nx.backend_copy(model_state))
+        new_state = step_fn.(batch, state)
+        assert_same_template(state.gradients, new_state.gradients)
+        new_state.gradients
+      end
+
+      assert_all_close(run.(:identity), run.(:static))
+      assert_all_close(run.(:identity), run.(:dynamic))
+    end
+
+    test "train_step/4 init template matches the gradient type under mixed precision" do
+      # The backward pass can yield f32 gradients for bf16 parameters, so the
+      # template cannot simply be zeros of the parameter type.
+      policy =
+        Axon.MixedPrecision.create_policy(
+          params: {:bf, 16},
+          compute: {:bf, 16},
+          output: {:bf, 16}
+        )
+
+      model = Axon.MixedPrecision.apply_policy(gradients_model(), policy)
+      {x, y} = gradients_batch()
+      batch = {Nx.as_type(x, :bf16), Nx.as_type(y, :bf16)}
+
+      for loss_scale <- [:identity, :static, :dynamic] do
+        {init_fn, step_fn} =
+          Axon.Loop.train_step(model, :mean_squared_error, :sgd,
+            keep_gradients?: true,
+            loss_scale: loss_scale
+          )
+
+        state = init_fn.(batch, Axon.ModelState.empty())
+        assert Nx.type(state.model_state.data["dense"]["kernel"]) == {:bf, 16}
+
+        new_state = step_fn.(batch, state)
+        assert_same_template(state.gradients, new_state.gradients)
+      end
+    end
+
+    test "trainer/4 exposes gradients to metrics and handlers" do
+      model = gradients_model()
+      data = List.duplicate(gradients_batch(), 4)
+
+      ExUnit.CaptureIO.capture_io(fn ->
+        result =
+          model
+          |> Axon.Loop.trainer(:mean_squared_error, :sgd, keep_gradients?: true, log: 0)
+          |> Axon.Loop.metric(&grad_norm/1, "gradient norm", :running_average, [:gradients])
+          |> Axon.Loop.handle_event(:iteration_completed, fn state ->
+            send(self(), {:gradients, state.step_state.gradients})
+            {:continue, state}
+          end)
+          |> Axon.Loop.run(data, Axon.ModelState.empty(), epochs: 1)
+
+        send(self(), {:result, result})
+      end)
+
+      assert_receive {:gradients, %{"dense" => %{"kernel" => _}}}
+      assert_receive {:result, %State{} = result}
+
+      assert %{"dense" => %{"kernel" => grad}} = result.step_state.gradients
+      assert Nx.shape(grad) == {1, 1}
+      assert Nx.to_number(result.metrics[0]["gradient norm"]) > 0
+    end
+
+    test "trainer/4 with keep_gradients? works with donate_state?: true" do
+      # With w = 1 and gradient 5w, both momentum steps are exact in f32.
+      # This keeps backend rounding differences out of the donation check.
+      model =
+        Axon.input("input")
+        |> Axon.dense(1, name: "dense", use_bias: false, kernel_initializer: :ones)
+
+      optimizer = Polaris.Optimizers.sgd(learning_rate: 0.125, momentum: 0.5)
+      loop = Loop.trainer(model, :mean_squared_error, optimizer, keep_gradients?: true, log: 0)
+      batch = gradients_batch()
+
+      for donate? <- [false, true] do
+        result = Loop.run(loop, [batch, batch], Axon.ModelState.empty(), donate_state?: donate?)
+        state = result.step_state
+
+        # First step gives w = 3/8. The second gradient is 15/8 and the
+        # momentum update gives w = 3/8 - (5/2 + 15/8) / 8 = -11/64.
+        assert_equal(state.gradients["dense"]["kernel"], Nx.tensor([[1.875]]))
+        assert_equal(state.model_state.data["dense"]["kernel"], Nx.tensor([[-0.171875]]))
+        assert map_leaves(state, &Nx.donatable?/1) |> Enum.uniq() == [false]
+      end
     end
   end
 
@@ -2384,7 +2699,7 @@ defmodule Axon.LoopTest do
 
       resumed = loop |> Loop.from_state(restored) |> Loop.run([batch, batch])
       assert_equal(resumed.step_state.x, inputs)
-      assert_equal(resumed.step_state.i, Nx.tensor(3))
+      assert_equal(resumed.step_state.i, Nx.u64(3))
     end
 
     test "resumes training from state" do

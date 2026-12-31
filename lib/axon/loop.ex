@@ -274,6 +274,7 @@ defmodule Axon.Loop do
     :init,
     :step,
     :attached_state,
+    :keep_gradients?,
     metrics: %{},
     handlers: @default_handlers
   ]
@@ -399,6 +400,13 @@ defmodule Axon.Loop do
       doing mixed precision training for numerical stability. Defaults to `:identity` or
       no loss-scaling.
 
+    * `:keep_gradients?` - whether to keep the gradients computed on each
+      iteration in the step state under the `:gradients` key. The gradients
+      have the same structure as `Axon.ModelState.trainable_parameters/1`
+      and are the unscaled gradients passed to the optimizer, before any
+      optimizer transformations such as clipping. Keeping them costs an extra
+      parameter-sized buffer per iteration. Defaults to `false`.
+
     * `:validate_inputs` - forwarded to `Axon.build/2`. Set to `false` to treat
       the shapes declared in `Axon.input/2` as hints. Defaults to `true`.
   """
@@ -408,10 +416,25 @@ defmodule Axon.Loop do
   end
 
   defp build_train_step(model, objective, optimizer, opts) do
-    opts = Keyword.validate!(opts, [:seed, :validate_inputs, loss_scale: :identity])
-    loss_scale = opts[:loss_scale] || :identity
+    opts =
+      Keyword.validate!(opts, [
+        :seed,
+        :validate_inputs,
+        loss_scale: :identity,
+        keep_gradients?: false
+      ])
 
-    {init_model_fn, forward_model_fn} = build_model_fns(model, :train, opts)
+    loss_scale = opts[:loss_scale] || :identity
+    keep_gradients? = opts[:keep_gradients?]
+
+    unless is_boolean(keep_gradients?) do
+      raise ArgumentError,
+            "expected :keep_gradients? to be a boolean, got: #{inspect(keep_gradients?)}"
+    end
+
+    {init_model_fn, forward_model_fn} =
+      build_model_fns(model, :train, Keyword.take(opts, [:seed, :validate_inputs]))
+
     {init_optimizer_fn, update_optimizer_fn} = build_optimizer_fns(optimizer)
     {init_loss_scale, scale_loss, unscale_grads} = build_loss_scale_fns(loss_scale)
 
@@ -471,7 +494,7 @@ defmodule Axon.Loop do
 
       new_model_state = Axon.ModelState.update(model_state, updated_parameters, updated_state)
 
-      %{
+      next = %{
         state
         | i: Nx.add(i, 1),
           x: inp,
@@ -482,6 +505,12 @@ defmodule Axon.Loop do
           optimizer_state: new_optimizer_state,
           loss_scale_state: new_loss_scale_state
       }
+
+      if keep_gradients? do
+        Map.put(next, :gradients, gradients)
+      else
+        Map.delete(next, :gradients)
+      end
     end
 
     init_fn = fn
@@ -493,7 +522,7 @@ defmodule Axon.Loop do
         loss_scale_state = init_loss_scale.()
 
         state = %{
-          i: Nx.tensor(0),
+          i: Nx.u64(0),
           x: zeros_like(inp),
           y_true: zeros_like(tar),
           y_pred: nil,
@@ -514,7 +543,13 @@ defmodule Axon.Loop do
         # Only the template is kept, so the traced step is never lowered.
         candidate = fn _, _, updated, _ -> updated end
         next = step_body.({inp, tar}, state, candidate)
-        widen_like(%{state | y_pred: zeros_like(next.y_pred)}, next)
+        state = widen_like(%{state | y_pred: zeros_like(next.y_pred)}, next)
+
+        if keep_gradients? do
+          Map.put(state, :gradients, zeros_like(next.gradients))
+        else
+          state
+        end
 
       data, state ->
         raise_bad_training_inputs!(data, state)
@@ -801,7 +836,8 @@ defmodule Axon.Loop do
         y_true: tensor() | container(tensor()), # True labels for use in metrics
         loss: tensor(), # Running average of loss over epoch
         model_state: container(tensor()), # Model parameters and state
-        optimizer_state: container(tensor()) # Optimizer state associated with each parameter
+        optimizer_state: container(tensor()), # Optimizer state associated with each parameter
+        gradients: container(tensor()) # Only when keep_gradients?: true
       }
 
   `Axon.Loop.run/4` returns the final `%Axon.Loop.State{}`, so you can extract the
@@ -869,6 +905,32 @@ defmodule Axon.Loop do
       |> Axon.Loop.trainer(:mean_squared_error, :sgd)
       |> Axon.Loop.run(data, model_state)
 
+  ### Inspecting gradients
+
+  With `keep_gradients?: true` the gradients of each batch are kept in the
+  step state under `:gradients`, so metrics and event handlers can read them.
+  Note the metric transform is the list `[:gradients]`, which passes the
+  gradient container as the single argument to the metric function:
+
+      grad_norm = fn grads ->
+        grads
+        |> Nx.Defn.Composite.reduce(Nx.tensor(0.0), fn g, acc -> Nx.add(acc, Nx.sum(Nx.pow(g, 2))) end)
+        |> Nx.sqrt()
+      end
+
+      model
+      |> Axon.Loop.trainer(:mean_squared_error, :adam, keep_gradients?: true)
+      |> Axon.Loop.metric(grad_norm, "gradient norm", :running_average, [:gradients])
+      |> Axon.Loop.handle_event(:iteration_completed, fn state ->
+        IO.inspect(state.step_state.gradients["dense_0"]["kernel"], label: "kernel gradient")
+        {:continue, state}
+      end)
+      |> Axon.Loop.run(data, Axon.ModelState.empty(), epochs: 5)
+
+  When resuming with `from_state/2`, the new trainer controls gradient retention.
+  Enabling it initializes missing gradients to zeros until the first new batch.
+  Disabling it discards any gradients saved in the checkpoint.
+
   ## Options
 
     * `:log` - training loss and metric log interval, in iterations. Every
@@ -884,17 +946,31 @@ defmodule Axon.Loop do
       doing mixed precision training for numerical stability. Defaults to `:identity` or
       no loss-scaling.
 
+    * `:keep_gradients?` - whether to keep the gradients computed on each
+      iteration in the step state under the `:gradients` key. The gradients
+      have the same structure as `Axon.ModelState.trainable_parameters/1`
+      and are the unscaled gradients passed to the optimizer, before any
+      optimizer transformations such as clipping. Keeping them costs an extra
+      parameter-sized buffer per iteration. Defaults to `false`.
+
     * `:validate_inputs` - forwarded to `Axon.build/2`. Set to `false` to treat
       the shapes declared in `Axon.input/2` as hints. Defaults to `true`.
   """
   def trainer(model, loss, optimizer, opts \\ []) do
-    opts = Keyword.validate!(opts, [:seed, :loss_scale, :validate_inputs, log: 50])
+    opts =
+      Keyword.validate!(opts, [
+        :seed,
+        :loss_scale,
+        :validate_inputs,
+        keep_gradients?: false,
+        log: 50
+      ])
 
     {objective, loss_fn} = build_objective(loss)
-    step_opts = Keyword.take(opts, [:loss_scale, :seed, :validate_inputs])
+    step_opts = Keyword.take(opts, [:loss_scale, :seed, :validate_inputs, :keep_gradients?])
     {init_fn, step_fn} = build_train_step(model, objective, optimizer, step_opts)
     log_interval = opts[:log] || 50
-    loop = loop(step_fn, init_fn)
+    loop = %Loop{loop(step_fn, init_fn) | keep_gradients?: opts[:keep_gradients?]}
 
     loop =
       if loss_fn do
@@ -1888,11 +1964,9 @@ defmodule Axon.Loop do
     end
 
     %Loop{
-      init: init_fn,
       step: step_fn,
       handlers: handler_fns,
-      metrics: metric_fns,
-      attached_state: attached_state
+      metrics: metric_fns
     } = loop
 
     sample_data =
@@ -1915,10 +1989,9 @@ defmodule Axon.Loop do
     {time, loop_state} =
       :timer.tc(fn ->
         init_loop_state(
-          init_fn,
+          loop,
           sample_data,
           init_state,
-          attached_state,
           max_epochs,
           max_iterations,
           jit_compile?,
@@ -2035,16 +2108,15 @@ defmodule Axon.Loop do
   ## Helpers
 
   defp init_loop_state(
-         init_fn,
+         loop,
          sample_data,
          init_state,
-         attached_state,
          max_epochs,
          max_iterations,
          jit_compile?,
          jit_opts
        ) do
-    case attached_state do
+    case loop.attached_state do
       %State{step_state: step_state} = state ->
         # Older supervised checkpoints lack :x. Restore it before strict compilation
         # so the second batch has the same state structure as the first.
@@ -2058,10 +2130,29 @@ defmodule Axon.Loop do
               step_state
           end
 
+        # A trainer may resume with a different retention setting. Match the
+        # compiled input structure before the first batch, without changing
+        # custom loops that own their own :gradients key.
+        step_state =
+          case loop.keep_gradients? do
+            true when not is_map_key(step_state, :gradients) ->
+              # Trace with the restored parameters. Mixed precision gradients
+              # can have a different type from their corresponding parameters.
+              infer = fn batch, state -> zeros_like(loop.step.(batch, state).gradients) end
+              gradients = maybe_jit(infer, [sample_data, step_state], true, jit_opts)
+              Map.put(step_state, :gradients, gradients)
+
+            false ->
+              Map.delete(step_state, :gradients)
+
+            _ ->
+              step_state
+          end
+
         %{state | max_epoch: max_epochs + state.epoch, step_state: step_state}
 
       nil ->
-        step_state = maybe_jit(init_fn, [sample_data, init_state], jit_compile?, jit_opts)
+        step_state = maybe_jit(loop.init, [sample_data, init_state], jit_compile?, jit_opts)
 
         %State{
           epoch: 0,
