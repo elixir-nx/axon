@@ -52,12 +52,14 @@ defmodule Axon.Compiler do
     seed = Keyword.get_lazy(opts, :seed, fn -> :erlang.system_time() end)
     print_values = Keyword.get(opts, :print_values, false)
     global_layer_options = Keyword.get(opts, :global_layer_options, [])
+    validate_inputs? = Keyword.get(opts, :validate_inputs, true)
 
     config = %{
       mode: mode,
       debug?: debug?,
       global_layer_options: global_layer_options,
-      print_values: print_values
+      print_values: print_values,
+      validate_inputs?: validate_inputs?
     }
 
     {time, {root_id, {cache, _op_counts, _block_cache, model_state_meta}}} =
@@ -65,7 +67,8 @@ defmodule Axon.Compiler do
         to_model_funs(
           id,
           nodes,
-          {%{}, %{}, %{}, %{parameters: %{}, state: %{}, frozen_parameters: %{}}},
+          {%{}, %{}, %{},
+           %{parameters: %{}, state: %{}, frozen_parameters: %{}, key_data: [], constraints: %{}}},
           config
         )
       end)
@@ -161,7 +164,8 @@ defmodule Axon.Compiler do
               data: init_params,
               parameters: parameters,
               state: %{},
-              frozen_parameters: %{}
+              frozen_parameters: %{},
+              constraints: %{}
             }
         end
 
@@ -170,7 +174,7 @@ defmodule Axon.Compiler do
 
       {time, params} =
         :timer.tc(fn ->
-          param_keys = get_keys(nodes, seed)
+          param_keys = get_keys(model_state_meta.key_data, seed)
 
           {_, {params, _}} =
             init_cache[root_id][:init].(template, init_cache, %{}, stacktrace, param_keys)
@@ -192,16 +196,7 @@ defmodule Axon.Compiler do
     {init_fun, predict_fun}
   end
 
-  defp get_keys(nodes, seed) do
-    {ids_and_data, _op_counts} =
-      Enum.reduce(nodes, {[], %{}}, fn
-        {_, %Axon.Node{id: id, op: op, name: name_fn, parameters: params}}, {keys, op_counts} ->
-          name = name_fn.(op, op_counts)
-          op_counts = Map.update(op_counts, op, 1, &(&1 + 1))
-          keys = get_node_keys(id, name, params, keys)
-          {keys, op_counts}
-      end)
-
+  defp get_keys(ids_and_data, seed) do
     {ids, data} = Enum.unzip(ids_and_data)
     data = List.flatten(data)
 
@@ -337,7 +332,7 @@ defmodule Axon.Compiler do
     |> Enum.map_join(", ", &inspect/1)
   end
 
-  defp merge_model_state!(state, init_state) do
+  defp merge_model_state!(%Axon.ModelState{} = state, %Axon.ModelState{} = init_state) do
     {data, unexpected} = merge_params!(state.data, init_state.data, [])
 
     if unexpected != [] do
@@ -347,8 +342,148 @@ defmodule Axon.Compiler do
       )
     end
 
-    %{state | data: data}
+    %{
+      state
+      | data: data,
+        frozen_parameters:
+          merge_frozen_parameters(
+            state.frozen_parameters,
+            init_state.frozen_parameters,
+            state.data
+          ),
+        constraints:
+          Axon.ModelState.merge_constraints(
+            state.constraints,
+            init_state.constraints,
+            state.data
+          )
+    }
   end
+
+  # Union graph-level `frozen:` flags with `Axon.ModelState.freeze/2`.
+  # Graph metadata stores lists of parameter names; `freeze/2` may nest
+  # maps for composite parameters (LSTM kernels) and blocks.
+  defp merge_frozen_parameters(graph_frozen, init_frozen, data) do
+    data = data || %{}
+
+    graph_frozen
+    |> normalize_frozen()
+    |> union_frozen(normalize_frozen(init_frozen), data)
+    |> valid_frozen_parameters(data)
+  end
+
+  defp normalize_frozen(nil), do: %{}
+  defp normalize_frozen(%{} = frozen) when not is_struct(frozen), do: frozen
+  defp normalize_frozen(_), do: %{}
+
+  defp union_frozen(left, right, data) when is_map(left) and is_map(right) do
+    Map.merge(left, right, fn key, left_val, right_val ->
+      union_frozen(left_val, right_val, nested_data(data, key))
+    end)
+  end
+
+  defp union_frozen(left, right, _data) when is_list(left) and is_list(right) do
+    Enum.uniq(left ++ right)
+  end
+
+  # Keep nested freeze maps exact: expand graph-style name lists against
+  # composite `data` instead of collapsing map keys into the list. Leaf
+  # parents stay lists, where map keys are parameter names. If `data` is
+  # missing or not a plain map, drop the mixed subtree instead of recursing
+  # on an unexpanded list.
+  defp union_frozen(left, right, data)
+       when is_list(left) and is_map(right) and not is_struct(right) and is_map(data) and
+              not is_struct(data) do
+    if composite_data?(data) do
+      union_frozen(expand_frozen_list(left, data), right, data)
+    else
+      Enum.uniq(left ++ Map.keys(right))
+    end
+  end
+
+  defp union_frozen(left, right, data)
+       when is_map(left) and not is_struct(left) and is_list(right) and is_map(data) and
+              not is_struct(data) do
+    union_frozen(right, left, data)
+  end
+
+  defp union_frozen(left, right, _data)
+       when (is_list(left) and is_map(right)) or (is_map(left) and is_list(right)) do
+    %{}
+  end
+
+  defp union_frozen(left, _right, _data) when is_list(left) or is_map(left), do: left
+  defp union_frozen(_left, right, _data), do: right
+
+  defp expand_frozen_list(names, data)
+       when is_list(names) and is_map(data) and not is_struct(data) do
+    Enum.reduce(names, %{}, fn name, acc ->
+      case Map.fetch(data, name) do
+        {:ok, nested} -> Map.put(acc, name, freeze_subtree(nested))
+        :error -> acc
+      end
+    end)
+  end
+
+  defp expand_frozen_list(_names, _data), do: %{}
+
+  defp freeze_subtree(%{} = map) when not is_struct(map) do
+    if Enum.all?(Map.values(map), &leaf_parameter?/1) do
+      Map.keys(map)
+    else
+      Map.new(map, fn {key, value} -> {key, freeze_subtree(value)} end)
+    end
+  end
+
+  defp freeze_subtree(_leaf), do: []
+
+  defp leaf_parameter?(%Nx.Tensor{}), do: true
+  defp leaf_parameter?(%Axon.Quantization.QTensor{}), do: true
+  defp leaf_parameter?(%Axon.ModelState.SharedParameter{}), do: true
+  defp leaf_parameter?(_), do: false
+
+  defp composite_data?(%{} = data) when not is_struct(data) do
+    Enum.any?(Map.values(data), fn
+      %{} = nested -> not leaf_parameter?(nested)
+      _ -> false
+    end)
+  end
+
+  defp nested_data(%{} = data, key) when not is_struct(data), do: Map.get(data, key)
+  defp nested_data(_data, _key), do: nil
+
+  defp valid_frozen_parameters(frozen, data) when is_map(frozen) and is_map(data) do
+    Enum.reduce(frozen, %{}, fn {key, value}, acc ->
+      case data do
+        %{^key => nested} ->
+          case valid_frozen_value(value, nested) do
+            :drop -> acc
+            kept -> Map.put(acc, key, kept)
+          end
+
+        _ ->
+          Logger.warning("found unexpected key in the frozen parameters map: #{inspect(key)}")
+          acc
+      end
+    end)
+  end
+
+  defp valid_frozen_parameters(_frozen, _data), do: %{}
+
+  defp valid_frozen_value([], nested) when is_struct(nested), do: []
+
+  defp valid_frozen_value(names, nested) when is_list(names) and is_map(nested) do
+    kept = Enum.filter(names, &Map.has_key?(nested, &1))
+    if kept == [], do: :drop, else: kept
+  end
+
+  defp valid_frozen_value(%{} = nested_frozen, %{} = nested_data)
+       when not is_struct(nested_frozen) and not is_struct(nested_data) do
+    kept = valid_frozen_parameters(nested_frozen, nested_data)
+    if kept == %{}, do: :drop, else: kept
+  end
+
+  defp valid_frozen_value(_value, _nested), do: :drop
 
   defp merge_params!(params, init_params, path) do
     Enum.reduce(init_params, {params, []}, fn {key, value}, {params, unexpected} ->
@@ -367,6 +502,9 @@ defmodule Axon.Compiler do
     end)
   end
 
+  # A tied parameter stays a reference, its source provides the type.
+  defp merge_type(_key, _template, %Axon.ModelState.SharedParameter{} = value), do: value
+
   defp merge_type(key, template, value) do
     if Nx.type(template) != Nx.type(value) do
       Logger.warning(
@@ -383,13 +521,15 @@ defmodule Axon.Compiler do
   defp normalize_blocks(params, %{
          state: meta_state,
          parameters: meta_params,
-         frozen_parameters: frozen
+         frozen_parameters: frozen,
+         constraints: constraints
        }) do
     model_state = %Axon.ModelState{
       data: %{},
       state: meta_state,
       parameters: meta_params,
-      frozen_parameters: frozen
+      frozen_parameters: frozen,
+      constraints: constraints
     }
 
     # Blocks are kinda hacky and produce a model state,
@@ -407,6 +547,16 @@ defmodule Axon.Compiler do
           if model_state.state == %{},
             do: state,
             else: Map.put(state, key, model_state.state)
+        end)
+        |> update_in([Access.key!(:frozen_parameters)], fn frozen ->
+          if model_state.frozen_parameters == %{},
+            do: frozen,
+            else: Map.put(frozen, key, model_state.frozen_parameters)
+        end)
+        |> update_in([Access.key!(:constraints)], fn constraints ->
+          if model_state.constraints == %{},
+            do: constraints,
+            else: Map.put(constraints, key, model_state.constraints)
         end)
         |> update_in([Access.key!(:data)], fn state ->
           Map.put(state, key, model_state.data)
@@ -450,8 +600,10 @@ defmodule Axon.Compiler do
     key = {:predict_cache, parent_id}
 
     case result_cache do
-      %{^key => {expr, state}} ->
-        {expr, {state, result_cache}}
+      %{^key => {expr, cached_state}} ->
+        # The cached state only covers the layers below this node, so keep
+        # what was accumulated from its siblings in the meantime
+        {expr, {Map.merge(cached_state, state), result_cache}}
 
       %{} ->
         {expr, {state, result_cache}} =
@@ -536,12 +688,16 @@ defmodule Axon.Compiler do
            op: :input,
            hooks: hooks,
            name: name_fn,
-           opts: [shape: _input_shape, optional: optional?]
+           opts: input_opts
          },
          nodes,
          {cache, op_counts, block_cache, model_state_meta},
-         %{mode: mode, print_values: print_values}
+         %{mode: mode, print_values: print_values, validate_inputs?: validate_inputs?}
        ) do
+    optional? = Keyword.fetch!(input_opts, :optional)
+    input_shape = Keyword.fetch!(input_opts, :shape)
+    # Use Keyword.get so models built before :names existed still compile
+    names = Keyword.get(input_opts, :names)
     name = name_fn.(:input, op_counts)
     op_counts = Map.update(op_counts, :input, 1, fn x -> x + 1 end)
     all_inputs = get_all_inputs(nodes)
@@ -549,8 +705,9 @@ defmodule Axon.Compiler do
     predict_fun = fn _params, inputs, state, _cache, result_cache, _fn_stacktrace ->
       value = get_input(all_inputs, inputs, name, optional?)
 
-      # TODO: Add this back in
-      # validate_input_shape!(value, shape)
+      if validate_inputs?, do: validate_input_shape!(name, value, input_shape)
+
+      value = rename_input(value, name, names)
 
       res =
         value
@@ -563,6 +720,11 @@ defmodule Axon.Compiler do
 
     init_fun = fn template, _cache, result_cache, _fn_stacktrace, _keys ->
       input = get_input(all_inputs, template, name, optional?)
+
+      if validate_inputs?, do: validate_input_shape!(name, input, input_shape)
+
+      input = rename_input(input, name, names)
+
       {Nx.to_template(input), {%{}, result_cache}}
     end
 
@@ -880,7 +1042,7 @@ defmodule Axon.Compiler do
           if sub_model_state.data == %{} do
             parent_params
           else
-            Map.put(parent_params, name, sub_model_state.data)
+            Map.put(parent_params, name, sub_model_state)
           end
 
         {pred_expr, {_, result_cache}} =
@@ -935,18 +1097,37 @@ defmodule Axon.Compiler do
     name = name_fn.(op_name, op_counts)
     op_counts = Map.update(op_counts, op_name, 1, fn x -> x + 1 end)
 
+    # Use the layer's resolved name for its random keys. Enumerating the nodes
+    # map separately can assign a different name to the same layer.
+    model_state_meta =
+      Map.update!(model_state_meta, :key_data, &get_node_keys(id, name, layer_params, &1))
+
     # Get parameter metadata for the layer
     model_state_meta =
       Enum.reduce(layer_params, model_state_meta, fn
-        %{kind: :parameter, frozen: frozen?, name: param_name}, acc ->
+        %{kind: :parameter, frozen: frozen?, name: param_name, constraint: constraint}, acc ->
           meta =
             Map.update!(acc, :parameters, fn layer_meta ->
               Map.update(layer_meta, name, [param_name], &[param_name | &1])
             end)
 
-          if frozen? do
-            Map.update!(meta, :frozen_parameters, fn layer_meta ->
-              Map.update(layer_meta, name, [param_name], &[param_name | &1])
+          meta =
+            if frozen? do
+              Map.update!(meta, :frozen_parameters, fn layer_meta ->
+                Map.update(layer_meta, name, [param_name], &[param_name | &1])
+              end)
+            else
+              meta
+            end
+
+          if constraint do
+            Map.update!(meta, :constraints, fn layer_meta ->
+              Map.update(
+                layer_meta,
+                name,
+                %{param_name => constraint},
+                &Map.put(&1, param_name, constraint)
+              )
             end)
           else
             meta
@@ -1005,6 +1186,113 @@ defmodule Axon.Compiler do
     {id, model_funs, cache, op_counts, block_cache, model_state_meta}
   end
 
+  # Checks the value given for an input against the shape declared in
+  # `Axon.input/2`. Undeclared shapes and omitted optional inputs pass.
+  defp validate_input_shape!(_name, _value, nil), do: :ok
+  defp validate_input_shape!(_name, %Axon.None{}, _shape), do: :ok
+
+  defp validate_input_shape!(name, value, shape),
+    do: check_input_shape!(name, value, shape, [])
+
+  defp check_input_shape!(name, value, shape, path) do
+    cond do
+      shape_tuple?(shape) -> check_input_leaf!(name, value, shape, path)
+      is_tuple(shape) -> check_input_tuple!(name, value, shape, path)
+      is_map(shape) -> check_input_map!(name, value, shape, path)
+    end
+  end
+
+  # Same rule as Axon.Shape.input/1: an empty tuple or a tuple starting
+  # with a dimension is a shape, any other tuple is a container.
+  defp shape_tuple?(shape) when is_tuple(shape) do
+    tuple_size(shape) == 0 or is_integer(elem(shape, 0)) or is_nil(elem(shape, 0))
+  end
+
+  defp shape_tuple?(_), do: false
+
+  defp check_input_leaf!(name, value, shape, path) do
+    value_shape =
+      case value do
+        %Nx.Tensor{} -> Nx.shape(value)
+        number when is_number(number) -> {}
+        _ -> raise_input_mismatch!(name, shape, value, path)
+      end
+
+    cond do
+      tuple_size(value_shape) != tuple_size(shape) ->
+        raise ArgumentError,
+              "invalid input #{input_label(name, path)}: expected rank #{tuple_size(shape)}" <>
+                " (#{inspect(shape)}), got rank #{tuple_size(value_shape)}" <>
+                " (#{inspect(value_shape)})"
+
+      Axon.Shape.compatible?(value_shape, shape) ->
+        :ok
+
+      true ->
+        {actual, expected, index} =
+          [Tuple.to_list(value_shape), Tuple.to_list(shape)]
+          |> Enum.zip()
+          |> Enum.with_index()
+          |> Enum.find_value(fn {{d1, d2}, index} ->
+            if d1 != d2 and d2 != nil, do: {d1, d2, index}
+          end)
+
+        raise ArgumentError,
+              "invalid input #{input_label(name, path)}: expected shape #{inspect(shape)}" <>
+                " (nil means any size), got #{inspect(value_shape)}." <>
+                " Dimension #{index} is #{actual}, expected #{expected}."
+    end
+  end
+
+  defp check_input_tuple!(name, value, shape, path)
+       when is_tuple(value) and tuple_size(value) == tuple_size(shape) do
+    Enum.zip_reduce(Tuple.to_list(shape), Tuple.to_list(value), 0, fn shape_elem,
+                                                                      value_elem,
+                                                                      index ->
+      check_input_shape!(name, value_elem, shape_elem, path ++ [index])
+      index + 1
+    end)
+
+    :ok
+  end
+
+  defp check_input_tuple!(name, value, shape, path),
+    do: raise_input_mismatch!(name, shape, value, path)
+
+  defp check_input_map!(name, %{} = value, shape, path) when not is_struct(value) do
+    if Map.keys(value) -- Map.keys(shape) != [] or map_size(value) != map_size(shape) do
+      raise_input_mismatch!(name, shape, value, path)
+    end
+
+    Enum.each(shape, fn {key, shape_elem} ->
+      check_input_shape!(name, Map.fetch!(value, key), shape_elem, path ++ [key])
+    end)
+  end
+
+  defp check_input_map!(name, value, shape, path),
+    do: raise_input_mismatch!(name, shape, value, path)
+
+  defp raise_input_mismatch!(name, shape, value, path) do
+    raise ArgumentError,
+          "invalid input #{input_label(name, path)}: expected #{inspect(shape)}" <>
+            " (nil means any size), got #{inspect(input_value_shapes(value))}"
+  end
+
+  defp input_label(name, []), do: inspect(name)
+  defp input_label(name, path), do: "#{inspect(name)} at #{inspect(path)}"
+
+  defp input_value_shapes(%Nx.Tensor{} = tensor), do: Nx.shape(tensor)
+  defp input_value_shapes(number) when is_number(number), do: {}
+  defp input_value_shapes(%_{} = struct), do: struct
+
+  defp input_value_shapes(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&input_value_shapes/1) |> List.to_tuple()
+
+  defp input_value_shapes(%{} = map),
+    do: Map.new(map, fn {k, v} -> {k, input_value_shapes(v)} end)
+
+  defp input_value_shapes(other), do: other
+
   defp get_all_inputs(nodes) do
     nodes
     |> Enum.filter(fn {_, %{op: op}} -> op == :input end)
@@ -1013,6 +1301,45 @@ defmodule Axon.Compiler do
       name_fn.(:input, %{})
     end)
     |> Enum.uniq()
+  end
+
+  defp rename_input(value, _name, nil), do: value
+  defp rename_input(%Axon.None{} = none, _name, _names), do: none
+
+  defp rename_input(%Nx.Tensor{} = tensor, name, names) do
+    actual = Nx.names(tensor)
+
+    merged =
+      if length(actual) == length(names) do
+        # declared names win over nil, incoming names are kept where
+        # the input declares nil, and conflicting names are an error
+        Enum.zip_with(actual, names, fn
+          actual_name, nil ->
+            actual_name
+
+          nil, declared_name ->
+            declared_name
+
+          same, same ->
+            same
+
+          _, _ ->
+            raise ArgumentError,
+                  "input #{inspect(name)} expected axis names #{inspect(names)}," <>
+                    " but received a tensor with names #{inspect(actual)}"
+        end)
+      else
+        # let Nx raise its rank mismatch error
+        names
+      end
+
+    Nx.rename(tensor, Axon.Shape.validate_axis_names!(merged))
+  end
+
+  defp rename_input(other, name, _names) do
+    raise ArgumentError,
+          "input #{inspect(name)} declares axis names, so it must receive" <>
+            " a tensor, got: #{inspect(other)}"
   end
 
   defp get_input(all_input_names, inputs, name, optional?) do
@@ -1339,8 +1666,23 @@ defmodule Axon.Compiler do
     initializer.(shape, type, keys[layer_id][name])
   end
 
-  defp maybe_freeze(param, true), do: Nx.Defn.Kernel.stop_grad(param)
   defp maybe_freeze(param, false), do: param
+  defp maybe_freeze(%Nx.Tensor{} = param, true), do: Nx.Defn.Kernel.stop_grad(param)
+
+  defp maybe_freeze(%Axon.Quantization.QTensor{} = param, true) do
+    %{
+      param
+      | value: maybe_freeze(param.value, true),
+        scale: maybe_freeze(param.scale, true),
+        zero_point: maybe_freeze(param.zero_point, true)
+    }
+  end
+
+  defp maybe_freeze(%{} = param, true) when not is_struct(param) do
+    Map.new(param, fn {key, value} -> {key, maybe_freeze(value, true)} end)
+  end
+
+  defp maybe_freeze(param, true), do: param
 
   defp maybe_print_values(value, layer, true) do
     Nx.Defn.Kernel.print_value(value, label: layer)
