@@ -543,7 +543,7 @@ defmodule Axon.LoopTest do
       restored = old |> Loop.serialize_state() |> Loop.deserialize_state()
       resumed = Loop.run(Loop.from_state(loop, restored), [batch, batch], Axon.ModelState.empty())
 
-      assert_equal(resumed.step_state.i, Nx.tensor(3))
+      assert_equal(resumed.step_state.i, Nx.u64(3))
       assert map_size(resumed.step_state.loss_scale_state) == 2
     end
 
@@ -820,7 +820,8 @@ defmodule Axon.LoopTest do
                loss_scale_state: _
              } = state
 
-      assert_equal(i, Nx.tensor(0))
+      assert Nx.type(i) == {:u, 64}
+      assert_equal(i, Nx.u64(0))
       assert Nx.shape(y_true) == {2, 1}
       assert Nx.shape(y_pred) == {2, 1}
       assert_equal(loss, Nx.tensor(0.0))
@@ -828,7 +829,8 @@ defmodule Axon.LoopTest do
       first = step_fn.({x, y}, state)
       last = Enum.reduce(1..4, first, fn _, state -> step_fn.({x, y}, state) end)
 
-      assert_equal(last.i, Nx.tensor(5))
+      assert Nx.type(last.i) == {:u, 64}
+      assert_equal(last.i, Nx.u64(5))
       assert Nx.shape(last.y_pred) == {2, 1}
       assert Nx.to_number(last.loss) < Nx.to_number(first.loss)
     end
@@ -1132,7 +1134,8 @@ defmodule Axon.LoopTest do
           |> Loop.run([batch, batch])
 
         state = result.step_state
-        assert_equal(state.i, Nx.tensor(3))
+        assert Nx.type(state.i) == {:u, 64}
+        assert_equal(state.i, Nx.u64(3))
         assert_all_close(state.model_state.data["dense"]["kernel"], Nx.tensor([[0.125]]))
 
         if unquote(after_resume) do
@@ -2713,7 +2716,7 @@ defmodule Axon.LoopTest do
 
       resumed = loop |> Loop.from_state(restored) |> Loop.run([batch, batch])
       assert_equal(resumed.step_state.x, inputs)
-      assert_equal(resumed.step_state.i, Nx.tensor(3))
+      assert_equal(resumed.step_state.i, Nx.u64(3))
     end
 
     test "resumes training from state" do

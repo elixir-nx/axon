@@ -522,7 +522,7 @@ defmodule Axon.Loop do
         loss_scale_state = init_loss_scale.()
 
         state = %{
-          i: Nx.tensor(0),
+          i: Nx.u64(0),
           x: zeros_like(inp),
           y_true: zeros_like(tar),
           y_pred: nil,
