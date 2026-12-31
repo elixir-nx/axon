@@ -292,15 +292,13 @@ defmodule Axon.Compiler do
   defp log_initialized_parameters(_data, init_data) when init_data == %{}, do: :ok
 
   defp log_initialized_parameters(data, init_data) do
-    case missing_paths(data, init_data, []) do
-      [] ->
-        :ok
-
-      paths ->
-        Logger.debug(
-          "the following parameters were not present in the initial model state" <>
-            " and were initialized from scratch: " <> format_paths(paths)
-        )
+    if :logger.allow(:debug, __MODULE__) and
+         Logger.compare_levels(:debug, Logger.get_process_level(self()) || :all) != :lt do
+      log_paths(
+        :debug,
+        "Missing parameters or state entries were initialized from scratch",
+        missing_paths(data, init_data, [])
+      )
     end
   end
 
@@ -325,22 +323,52 @@ defmodule Axon.Compiler do
     end)
   end
 
-  defp format_paths(paths) do
-    paths
-    |> Enum.map(&Enum.join(Enum.reverse(&1), "."))
-    |> Enum.sort()
-    |> Enum.map_join(", ", &inspect/1)
+  defp log_paths(_level, _message, []), do: :ok
+
+  defp log_paths(level, message, paths) do
+    prefix = "[#{length(paths)} total] #{message}: "
+    # Keep complete paths together and leave room for the message prefix.
+    limit = Application.get_env(:logger, :truncate, :infinity)
+    prefix_size = byte_size(prefix)
+
+    last =
+      paths
+      |> Enum.map(&format_path/1)
+      |> Enum.sort()
+      |> Enum.reduce("", fn
+        path, "" ->
+          path
+
+        path, chunk
+        when limit == :infinity or prefix_size + byte_size(chunk) + 2 + byte_size(path) <= limit ->
+          chunk <> ", " <> path
+
+        path, chunk ->
+          Logger.log(level, prefix <> chunk)
+          path
+      end)
+
+    Logger.log(level, prefix <> last)
+  end
+
+  defp format_path(reversed) do
+    path = Enum.reverse(reversed)
+
+    if Enum.all?(path, &is_binary/1) do
+      inspect(Enum.join(path, "."))
+    else
+      inspect(path, charlists: :as_lists)
+    end
   end
 
   defp merge_model_state!(%Axon.ModelState{} = state, %Axon.ModelState{} = init_state) do
     {data, unexpected} = merge_params!(state.data, init_state.data, [])
 
-    if unexpected != [] do
-      Logger.warning(
-        "the following keys in the initial model state do not correspond to any" <>
-          " parameter of the model and were ignored: " <> format_paths(unexpected)
-      )
-    end
+    log_paths(
+      :warning,
+      "Unexpected keys in the initial model state were ignored",
+      unexpected
+    )
 
     %{
       state
@@ -493,8 +521,7 @@ defmodule Axon.Compiler do
           {%{params | key => merged}, nested_unexpected ++ unexpected}
 
         %{^key => template} ->
-          name = Enum.join(Enum.reverse([key | path]), ".")
-          {%{params | key => merge_type(name, template, value)}, unexpected}
+          {%{params | key => merge_type([key | path], template, value)}, unexpected}
 
         _ ->
           {params, [[key | path] | unexpected]}
@@ -503,12 +530,22 @@ defmodule Axon.Compiler do
   end
 
   # A tied parameter stays a reference, its source provides the type.
-  defp merge_type(_key, _template, %Axon.ModelState.SharedParameter{} = value), do: value
+  defp merge_type(_path, _template, %Axon.ModelState.SharedParameter{} = value), do: value
 
-  defp merge_type(key, template, value) do
+  defp merge_type(path, template, value) do
+    expected = Nx.shape(template)
+    actual = Nx.shape(value)
+
+    if expected != actual do
+      Logger.warning(
+        "initial shape for parameter #{Enum.join(Enum.reverse(path), ".")} does not match the model, " <>
+          "expected #{inspect(expected)}, got #{inspect(actual)}"
+      )
+    end
+
     if Nx.type(template) != Nx.type(value) do
       Logger.warning(
-        "initial type for parameter #{key} does not match policy," <>
+        "initial type for parameter #{Enum.join(Enum.reverse(path), ".")} does not match policy," <>
           " consider using Axon.MixedPrecision.cast before passing" <>
           " initial state to model initialization function to avoid" <>
           " type casts"

@@ -6201,6 +6201,58 @@ defmodule CompilerTest do
   describe "initial state diagnostics" do
     @describetag :capture_log
 
+    test "identifies non-string keys without treating them as model names" do
+      model = Axon.input("input") |> Axon.dense(2, name: "dense")
+      {init, _} = Axon.build(model)
+      template = Nx.template({1, 1}, :f32)
+      state = init.(template, ModelState.empty())
+
+      data =
+        state.data
+        |> Map.put(:dense, Nx.tensor(0))
+        |> Map.put({"stale", 1}, Nx.tensor(0))
+        |> put_in(["dense", :kernel], Nx.tensor(0))
+
+      log =
+        capture_log(fn ->
+          loaded = init.(template, ModelState.new(data))
+          assert_equal(loaded.data, state.data)
+        end)
+
+      assert log =~ "[:dense]"
+      assert log =~ ~s|[{"stale", 1}]|
+      assert log =~ ~s|["dense", :kernel]|
+      refute log =~ "initialized from scratch"
+    end
+
+    test "reports every unexpected key across multiple bounded warnings" do
+      model = Axon.input("input") |> Axon.dense(1)
+      {init, _} = Axon.build(model)
+      names = for i <- 1000..1999, do: "unexpected_#{i}"
+      state = ModelState.new(Map.new(names, &{&1, %{}}))
+      log = capture_log(fn -> init.(Nx.template({1, 1}, :f32), state) end)
+
+      assert Regex.scan(~r/unexpected_\d+/, log) |> List.flatten() == names
+      assert log =~ "[1000 total]"
+      refute log =~ "(truncated)"
+    end
+
+    test "warns about broadcastable shapes and preserves the supplied tensor" do
+      model = Axon.input("input") |> Axon.dense(2, name: "dense")
+      {init, _} = Axon.build(model)
+      bias = Nx.tensor([4.0])
+      state = ModelState.new(%{"dense" => %{"bias" => bias}})
+
+      log =
+        capture_log(fn ->
+          loaded = init.(Nx.template({1, 1}, :f32), state)
+          assert_equal(loaded.data["dense"]["bias"], bias)
+        end)
+
+      assert log =~ "dense.bias"
+      assert log =~ "expected {2}, got {1}"
+    end
+
     test "logs parameters initialized from scratch when initial state is partial" do
       model =
         Axon.input("input", shape: {nil, 1})

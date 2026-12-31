@@ -78,7 +78,9 @@ while `predict_fn` has the signature:
 predict_fn.(model_state :: Axon.ModelState.t(), input :: map(tensor) | tensor)
 ```
 
-`init_fn` returns all of your model's trainable parameters and state. You need to pass a template of the expected inputs because the shape of certain model parameters often depend on the shape of model inputs. You also need to pass any initial parameters you want your model to start with. This is useful for things like transfer learning, which you can read about in another guide. Parameters missing from the initial state are initialized from scratch (and logged at `:debug` level when the initial state is not empty), while keys in the initial state that do not correspond to any model parameter are ignored with a warning.
+`init_fn` uses the input template to determine parameter shapes and returns an `Axon.ModelState`. Pass `Axon.ModelState.empty()` to initialize everything from scratch, or pass a saved state to reuse parameters for transfer learning.
+
+When tracing initialization with a nonempty state, Axon logs missing parameters and state entries at the `:debug` level and initializes them from scratch. It warns about unexpected keys and ignores them. Check shape warnings carefully because Axon keeps the supplied tensor shapes, which can lead to unintended broadcasting.
 
 `predict_fn` returns transformed inputs from your model's trainable parameters and the given inputs.
 

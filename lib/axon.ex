@@ -4812,31 +4812,27 @@ defmodule Axon do
           Axon.ModelState.new(%{"dense_0" => dense_params})
         )
 
-  Initialization is a pure function: the model (`%Axon{}`) never carries
-  parameters, nothing is allocated or cached on the backend, and calling
-  `init_fn` again returns an equivalent state. The template is needed
-  only because parameter shapes depend on input shapes; no computation
-  is run on the template values.
+  The input template determines parameter shapes. The returned state
+  holds the initialized tensors. Calling `init_fn` leaves the model
+  unchanged. Set `:seed` when building the model to reproduce random
+  initialization across builds.
 
-  Given an initial state, `init_fn`:
+  When loading a partial state, `init_fn` matches entries by path.
 
-    * uses the tensors found in the initial state for the parameters
-      they name, casting them to the model's precision policy when the
-      types differ (a warning is logged when a cast happens);
+    * It uses the supplied tensors and warns when it casts them to
+      match the model's precision policy.
+    * It initializes missing parameters and state entries from their
+      layer initializers. For a nonempty initial state, it lists the
+      missing paths at the `:debug` log level.
+    * It ignores unexpected keys and logs their paths in a warning.
 
-    * initializes every parameter that is not present in the initial
-      state from the layer's initializer. When the initial state is not
-      empty, the initialized parameters are logged at `:debug` level so
-      you can verify that a set of loaded parameters covered the whole
-      model;
+  A shape mismatch also produces a warning. The supplied tensor keeps
+  its shape, so check these warnings before inference. For example, a
+  bias of shape `{1}` can broadcast across every output of a dense layer
+  that expects a bias of shape `{2}`.
 
-    * ignores keys in the initial state that do not correspond to any
-      parameter of the model and logs them in a warning, which is useful
-      for tracking down naming mismatches when porting parameters from
-      other frameworks.
-
-  Because of this, running `init_fn` with your loaded parameters is the
-  recommended way to validate them before inference.
+  These diagnostics run during tracing. Calls that reuse a compiled
+  initialization function may skip them.
 
   ## `predict_fn`
 
@@ -4846,10 +4842,8 @@ defmodule Axon do
       {_init_fn, predict_fn} = Axon.build(model, opts)
       predict_fn.(model_state, input)
 
-  `predict_fn` is also a pure function of its arguments: it does not
-  mutate the model state or keep hidden state on the backend, so the
-  same state and inputs always produce the same output. In `:inference`
-  mode (the default) it returns the model output. In `:train` mode it
+  `predict_fn` leaves the supplied model state unchanged. In
+  `:inference` mode (the default) it returns the model output. In `:train` mode it
   returns `%{prediction: output, state: updated_state}`, where
   `updated_state` contains the layer state (such as batch normalization
   statistics) computed during the forward pass; it is up to the caller
