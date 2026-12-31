@@ -14,7 +14,7 @@
 
     <script src="dist/handlebars.runtime-NWIB6V2M.js"></script>
     <script src="dist/handlebars.templates-K7URE6B4.js"></script>
-    <script src="dist/sidebar_items-617AC4B3.js"></script>
+    <script src="dist/sidebar_items-B55BF5AB.js"></script>
     <script src="docs_config.js"></script>
     <script async src="dist/html-YIPIRHGU.js"></script>
 
@@ -403,11 +403,11 @@ tied and quantized parameters, and state are left untouched.</p>
 leaf parameter and returns <code class="inline">true</code> if <code class="inline">constraint</code> should be applied
 to it or <code class="inline">false</code> otherwise. <code class="inline">constraint</code> is an arity 1 function which
 receives a parameter tensor and returns the projected tensor, such as
-the functions in <a href="Axon.Constraints.html"><code class="inline">Axon.Constraints</code></a>:</p><pre><code class="makeup elixir" translate="no"><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">constrain</span><span class="p" data-group-id="3350882862-1">(</span><span class="w">
+the functions in <a href="Axon.Constraints.html"><code class="inline">Axon.Constraints</code></a>:</p><pre><code class="makeup elixir" translate="no"><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">constrain</span><span class="p" data-group-id="7708191058-1">(</span><span class="w">
   </span><span class="n">model_state</span><span class="p">,</span><span class="w">
-  </span><span class="o">&amp;</span><span class="n">match?</span><span class="p" data-group-id="3350882862-2">(</span><span class="p" data-group-id="3350882862-3">[</span><span class="bp">_</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="3350882862-3">]</span><span class="p">,</span><span class="w"> </span><span class="ni">&amp;1</span><span class="p" data-group-id="3350882862-2">)</span><span class="p">,</span><span class="w">
-  </span><span class="nc">Axon.Constraints</span><span class="o">.</span><span class="n">max_norm</span><span class="p" data-group-id="3350882862-4">(</span><span class="ss">max</span><span class="p">:</span><span class="w"> </span><span class="mf">2.0</span><span class="p" data-group-id="3350882862-4">)</span><span class="w">
-</span><span class="p" data-group-id="3350882862-1">)</span></code></pre><p>Constraining a parameter again replaces its previous constraint.</p><p><a href="Axon.Loop.html#train_step/4"><code class="inline">Axon.Loop.train_step/4</code></a> applies constraints to the parameters produced
+  </span><span class="o">&amp;</span><span class="n">match?</span><span class="p" data-group-id="7708191058-2">(</span><span class="p" data-group-id="7708191058-3">[</span><span class="bp">_</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="7708191058-3">]</span><span class="p">,</span><span class="w"> </span><span class="ni">&amp;1</span><span class="p" data-group-id="7708191058-2">)</span><span class="p">,</span><span class="w">
+  </span><span class="nc">Axon.Constraints</span><span class="o">.</span><span class="n">max_norm</span><span class="p" data-group-id="7708191058-4">(</span><span class="ss">max</span><span class="p">:</span><span class="w"> </span><span class="mf">2.0</span><span class="p" data-group-id="7708191058-4">)</span><span class="w">
+</span><span class="p" data-group-id="7708191058-1">)</span></code></pre><p>Constraining a parameter again replaces its previous constraint.</p><p><a href="Axon.Loop.html#train_step/4"><code class="inline">Axon.Loop.train_step/4</code></a> applies constraints to the parameters produced
 by every optimizer update, and <a href="#apply_constraints/1"><code class="inline">apply_constraints/1</code></a> applies them to a
 model state directly. Only trainable, non-frozen parameters are
 constrained.</p><p>Constraints are stored as functions in the model state metadata, so
@@ -462,10 +462,10 @@ deserialized when the module defining the constraint is available.</p>
 using the given mask.</p><p>The mask is an arity 1 function which takes the access path to the
 leaf parameter and returns <code class="inline">true</code> if the parameter should be frozen
 or <code class="inline">false</code> otherwise. With this, you can construct flexible masking
-policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="0932683647-1">fn</span><span class="w">
-  </span><span class="p" data-group-id="0932683647-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="0932683647-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">String</span><span class="o">.</span><span class="n">to_integer</span><span class="p" data-group-id="0932683647-3">(</span><span class="n">n</span><span class="p" data-group-id="0932683647-3">)</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
+policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="0166801435-1">fn</span><span class="w">
+  </span><span class="p" data-group-id="0166801435-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="0166801435-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">String</span><span class="o">.</span><span class="n">to_integer</span><span class="p" data-group-id="0166801435-3">(</span><span class="n">n</span><span class="p" data-group-id="0166801435-3">)</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
   </span><span class="bp">_</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="no">false</span><span class="w">
-</span><span class="k" data-group-id="0932683647-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
+</span><span class="k" data-group-id="0166801435-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
 freezing the entire model.</p>
   </section>
 </section>
@@ -596,12 +596,12 @@ an embedding layer to an output projection.</li></ul><h2 id="tie/4-examples" cla
   <span class="text">Examples</span>
 </h2>
 <pre><code class="makeup elixir" translate="no"><span class="c1"># Tie output projection to embedding weights (transposed)</span><span class="w">
-</span><span class="n">model_state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">tie</span><span class="p" data-group-id="5634031134-1">(</span><span class="w">
+</span><span class="n">model_state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Axon.ModelState</span><span class="o">.</span><span class="n">tie</span><span class="p" data-group-id="7629220662-1">(</span><span class="w">
   </span><span class="n">model_state</span><span class="p">,</span><span class="w">
-  </span><span class="p" data-group-id="5634031134-2">[</span><span class="s">&quot;output&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="5634031134-2">]</span><span class="p">,</span><span class="w">
-  </span><span class="p" data-group-id="5634031134-3">[</span><span class="s">&quot;embed&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="5634031134-3">]</span><span class="p">,</span><span class="w">
+  </span><span class="p" data-group-id="7629220662-2">[</span><span class="s">&quot;output&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="7629220662-2">]</span><span class="p">,</span><span class="w">
+  </span><span class="p" data-group-id="7629220662-3">[</span><span class="s">&quot;embed&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="7629220662-3">]</span><span class="p">,</span><span class="w">
   </span><span class="ss">transform</span><span class="p">:</span><span class="w"> </span><span class="o">&amp;</span><span class="nc">Nx</span><span class="o">.</span><span class="n">transpose</span><span class="o">/</span><span class="mi">1</span><span class="w">
-</span><span class="p" data-group-id="5634031134-1">)</span></code></pre>
+</span><span class="p" data-group-id="7629220662-1">)</span></code></pre>
   </section>
 </section>
 <section class="detail" id="trainable_parameters/1">
@@ -673,10 +673,10 @@ an embedding layer to an output projection.</li></ul><h2 id="tie/4-examples" cla
 using the given mask.</p><p>The mask is an arity 1 function which takes the access path to the
 leaf parameter and returns <code class="inline">true</code> if the parameter should be unfrozen
 or <code class="inline">false</code> otherwise. With this, you can construct flexible masking
-policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="0842436735-1">fn</span><span class="w">
-  </span><span class="p" data-group-id="0842436735-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="0842436735-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">n</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
+policies:</p><pre><code class="makeup elixir" translate="no"><span class="k" data-group-id="9906834342-1">fn</span><span class="w">
+  </span><span class="p" data-group-id="9906834342-2">[</span><span class="s">&quot;dense_&quot;</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">n</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;kernel&quot;</span><span class="p" data-group-id="9906834342-2">]</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">n</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">3</span><span class="w">
   </span><span class="bp">_</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="no">false</span><span class="w">
-</span><span class="k" data-group-id="0842436735-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
+</span><span class="k" data-group-id="9906834342-1">end</span></code></pre><p>The default mask returns <code class="inline">true</code> for all paths, and is equivalent to
 unfreezing the entire model.</p>
   </section>
 </section>
