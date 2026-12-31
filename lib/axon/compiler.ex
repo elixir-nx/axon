@@ -1576,7 +1576,7 @@ defmodule Axon.Compiler do
         %Axon.None{} = out ->
           out
 
-        %Axon.StatefulOutput{output: out} = stateful ->
+        %Axon.StatefulOutput{output: %Nx.Tensor{} = out} = stateful ->
           out = Nx.Defn.Expr.metadata(Nx.Defn.Expr.tensor(out), %{axon_layer: op_name})
           %{stateful | output: out}
 
