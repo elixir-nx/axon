@@ -6631,6 +6631,26 @@ defmodule CompilerTest do
   end
 
   describe "deferred" do
+    test "a training step updates the kernel inside a deferred layer" do
+      model =
+        Axon.input("x")
+        |> Axon.deferred(fn {input, _template} ->
+          Axon.dense(input, 1, name: "inner", use_bias: false, kernel_initializer: :ones)
+        end)
+
+      batch = {Nx.tensor([[1.0]]), Nx.tensor([[0.0]])}
+      {init, step} = Axon.Loop.train_step(model, :mean_squared_error, :sgd)
+      state = init.(batch, ModelState.empty())
+      assert state.model_state.parameters["deferred_0"]["inner"] == ["kernel"]
+
+      trained = step.(batch, state)
+
+      assert_all_close(
+        trained.model_state.data["deferred_0"]["inner"]["kernel"],
+        Nx.tensor([[0.98]])
+      )
+    end
+
     test "single-parent factory sees parent output template and sizes a downstream layer" do
       input = Axon.input("x", shape: {nil, 16})
       encoder = Axon.dense(input, 8)

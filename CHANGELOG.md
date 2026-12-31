@@ -13,6 +13,7 @@
 
 ### Bug Fixes
 
+* Training updates the parameters of layers inside `Axon.deferred`
 * A parameter declared as frozen inside `Axon.block` stays frozen
 * `Axon.Loop.train_step/4` accepts a model state with tied parameters
 * Layer state such as batch norm statistics is no longer lost when a node is reached again after a stateful branch, as in `Axon.residual/4`
