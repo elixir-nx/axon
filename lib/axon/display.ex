@@ -297,10 +297,9 @@ defmodule Axon.Display do
   defp shape_string(shape, names) do
     shape
     |> Tuple.to_list()
-    |> Enum.zip(names)
-    |> Enum.map(fn
-      {n, nil} -> "[#{n}]"
-      {n, name} -> "[#{name}: #{n}]"
+    |> Enum.zip_with(names, fn
+      n, nil -> "[#{n}]"
+      n, name -> "[#{name}: #{n}]"
     end)
     |> Enum.join("")
   end

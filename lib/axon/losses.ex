@@ -144,7 +144,7 @@ defmodule Axon.Losses do
     y_true = Nx.as_type(y_true, merged_type)
     y_pred = Nx.as_type(y_pred, merged_type)
 
-    {logits?, logits} = logits(y_pred)
+    {logits?, sigmoid?, logits} = logits(y_pred, :sigmoid)
 
     loss_before_avg =
       cond do
@@ -163,7 +163,7 @@ defmodule Axon.Losses do
 
           sigmoid_cross_entropy_from_logits(y_true, logits)
 
-        logits? ->
+        sigmoid? ->
           # This is the path Keras takes when the output is a sigmoid
           # and it seems to be the more numerically stable path in those
           # cases, so we cache logits as metadata in sigmoid and then use
@@ -314,7 +314,7 @@ defmodule Axon.Losses do
       end
 
     sparse = opts[:sparse]
-    {logits?, logits} = logits(y_pred)
+    {logits?, softmax?, logits} = logits(y_pred, :softmax)
 
     loss_before_avg =
       cond do
@@ -333,8 +333,8 @@ defmodule Axon.Losses do
 
           softmax_cross_entropy_from_logits(y_true, logits, sparse: sparse)
 
-        logits? ->
-          softmax_cross_entropy_from_logits(y_true, logits)
+        softmax? ->
+          softmax_cross_entropy_from_logits(y_true, logits, sparse: sparse)
 
         sparse ->
           # If y_true is not at least rank 2, add a new axis to select
@@ -1005,6 +1005,71 @@ defmodule Axon.Losses do
   end
 
   @doc """
+  Quantile loss, also known as pinball loss.
+
+  For a quantile $q$ and error $d = y_{true} - y_{pred}$ the loss is
+  $\max(q \cdot d, (q - 1) \cdot d)$. It is minimized when `y_pred` is
+  the $q$-th quantile of `y_true`, so a model trained with it predicts a
+  quantile instead of a mean. Under-predicting costs $q$ per unit and
+  over-predicting costs $1 - q$, which is what pushes the prediction up
+  to a high quantile or down to a low one. With $q = 0.5$ it is half the
+  mean absolute error.
+
+  ## Argument Shapes
+
+    * `y_true` - $(d_0, d_1, ..., d_n)$
+    * `y_pred` - $(d_0, d_1, ..., d_n)$
+
+  ## Options
+
+    * `:reduction` - reduction mode. One of `:mean`, `:sum`, or `:none`.
+      Defaults to `:none`.
+
+    * `:quantile` - the quantile to predict, between 0 and 1 inclusive.
+      Defaults to `0.5`.
+
+  ## Examples
+
+      iex> y_true = Nx.tensor([[1.0], [1.5], [2.0]])
+      iex> y_pred = Nx.tensor([[0.8], [1.8], [2.1]])
+      iex> Axon.Losses.quantile(y_true, y_pred, quantile: 0.9)
+      #Nx.Tensor<
+        f32[3][1]
+        [
+          [0.17999998],
+          [0.029999996],
+          [0.00999999]
+        ]
+      >
+
+      iex> y_true = Nx.tensor([[1.0], [1.5], [2.0]])
+      iex> y_pred = Nx.tensor([[0.8], [1.8], [2.1]])
+      iex> Axon.Losses.quantile(y_true, y_pred, quantile: 0.9, reduction: :mean)
+      #Nx.Tensor<
+        f32
+        0.07333332
+      >
+  """
+  defn quantile(y_true, y_pred, opts \\ []) do
+    opts = keyword!(opts, reduction: :none, quantile: 0.5)
+
+    quantile = validate_quantile!(opts[:quantile])
+    error = y_true - y_pred
+
+    Nx.max(quantile * error, (quantile - 1) * error)
+    |> reduction(opts[:reduction])
+  end
+
+  deftransformp validate_quantile!(quantile) do
+    unless is_number(quantile) and quantile >= 0 and quantile <= 1 do
+      raise ArgumentError,
+            "expected :quantile to be a number between 0 and 1 inclusive, got: #{inspect(quantile)}"
+    end
+
+    quantile
+  end
+
+  @doc """
   Connectionist Temporal Classification loss.
 
   ## Argument Shapes
@@ -1227,13 +1292,15 @@ defmodule Axon.Losses do
     end
   end
 
-  deftransformp logits(tensor) do
+  # Returns whether the tensor has cached logits, whether they
+  # come from the given activation, and the logits themselves.
+  deftransformp logits(tensor, activation) do
     case tensor do
-      %Nx.Tensor{data: %Nx.Defn.Expr{op: :metadata, args: [_, %{logits: logits}]}} ->
-        {true, logits}
+      %Nx.Tensor{data: %Nx.Defn.Expr{op: :metadata, args: [_, %{logits: logits} = metadata]}} ->
+        {true, metadata[:activation] == activation, logits}
 
       _ ->
-        {false, nil}
+        {false, false, nil}
     end
   end
 
