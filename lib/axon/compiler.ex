@@ -990,7 +990,7 @@ defmodule Axon.Compiler do
           if sub_model_state.data == %{} do
             parent_params
           else
-            Map.put(parent_params, name, sub_model_state.data)
+            Map.put(parent_params, name, sub_model_state)
           end
 
         {pred_expr, {_, result_cache}} =
