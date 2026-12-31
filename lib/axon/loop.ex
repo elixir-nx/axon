@@ -212,7 +212,7 @@ defmodule Axon.Loop do
   require Logger
 
   alias __MODULE__, as: Loop
-  alias Axon.Loop.State
+  alias Axon.Loop.{Fused, FusedBatches, State}
 
   import Axon.Shared
   import Nx.Defn, only: [defnp: 2]
@@ -982,10 +982,7 @@ defmodule Axon.Loop do
 
     if log_interval > 0 do
       loop
-      |> log(&supervised_log_message_fn/1,
-        event: :iteration_completed,
-        filter: [every: {:epoch, log_interval}]
-      )
+      |> handle_event(:iteration_completed, &log_training/1, every: {:epoch, log_interval})
       |> log(fn _ -> "\n" end, event: :epoch_completed)
     else
       loop
@@ -1078,7 +1075,7 @@ defmodule Axon.Loop do
     {init_fn, step_fn} = eval_step(model)
 
     loop(step_fn, init_fn)
-    |> log(&supervised_log_message_fn(&1, false), event: :iteration_completed)
+    |> handle_event(:iteration_completed, &log_evaluation/1)
   end
 
   @doc """
@@ -1267,23 +1264,26 @@ defmodule Axon.Loop do
     filter = opts[:filter] || :always
     device = opts[:device] || :stdio
 
-    log_fn = fn %State{} = state ->
-      try do
-        msg = message_fn.(state)
-        IO.write(device, msg)
-        {:continue, state}
-      rescue
-        error ->
-          Logger.error(
-            "Error on Axon.Loop.log/5 callback: " <>
-              Exception.format(:error, error, __STACKTRACE__)
-          )
+    handle_event(loop, event, &write_log(&1, message_fn, device), filter)
+  end
 
-          {:halt_loop, state}
-      end
+  defp log_training(state), do: write_log(state, &supervised_log_message_fn/1, :stdio)
+  defp log_evaluation(state), do: write_log(state, &supervised_log_message_fn(&1, false), :stdio)
+
+  defp write_log(state, message_fn, device) do
+    try do
+      msg = message_fn.(state)
+      IO.write(device, msg)
+      {:continue, state}
+    rescue
+      error ->
+        Logger.error(
+          "Error on Axon.Loop.log/5 callback: " <>
+            Exception.format(:error, error, __STACKTRACE__)
+        )
+
+        {:halt_loop, state}
     end
-
-    handle_event(loop, event, log_fn, filter)
   end
 
   @doc """
@@ -1902,6 +1902,10 @@ defmodule Axon.Loop do
       iteration. This may help avoid OOMs when training large models, but it will slow
       training down.
 
+    * `:fuse` - set to `true` to run up to 32 batches per device computation,
+      or pass a positive integer for the chunk size. Defaults to `false`.
+      See the section on fused loops below.
+
     * `:donate_state?` - whether or not to donate the buffers backing the loop's
       step state to the step function on each iteration. See the section below.
       Defaults to `false`.
@@ -1912,6 +1916,24 @@ defmodule Axon.Loop do
   Additional options are forwarded to `Nx.Defn.jit` as JIT-options. If no JIT
   options are set, the default options set with `Nx.Defn.default_options` are
   used.
+
+  ## Fused loops
+
+  Fusion groups consecutive batches into a single device-side loop. It can
+  reduce dispatch overhead for small models at the cost of holding a chunk
+  of batches in memory. A short final chunk is padded with copies of its
+  last batch for compilation and transfer. Only real batches are processed.
+
+      Axon.Loop.run(loop, data, Axon.ModelState.empty(), compiler: EXLA, fuse: 8)
+
+  Fusion requires JIT compilation. Batches in a chunk must have matching
+  container structures, shapes and types. The step state and accumulated
+  metrics must keep the same shapes and types through the device loop.
+
+  Built-in progress logs are emitted after each chunk. Epoch handlers run
+  normally. If you attach a custom `:iteration_started` or
+  `:iteration_completed` handler, the loop runs one batch at a time so
+  handlers see the full state, can change metrics and can halt exactly.
 
   ## Buffer donation
 
@@ -1956,6 +1978,7 @@ defmodule Axon.Loop do
     {jit_compile?, opts} = Keyword.pop(opts, :jit_compile?, true)
     {strict?, opts} = Keyword.pop(opts, :strict?, true)
     {donate_state?, opts} = Keyword.pop(opts, :donate_state?, false)
+    {fuse, opts} = Keyword.pop(opts, :fuse, false)
     {force_garbage_collection?, jit_opts} = Keyword.pop(opts, :force_garbage_collection?, false)
     debug? = Keyword.get(jit_opts, :debug, false)
 
@@ -1968,6 +1991,8 @@ defmodule Axon.Loop do
       handlers: handler_fns,
       metrics: metric_fns
     } = loop
+
+    chunk_size = fusion_size(fuse, jit_compile?, handler_fns)
 
     sample_data =
       case Enum.take(data, 1) do
@@ -2040,14 +2065,15 @@ defmodule Axon.Loop do
                   end
 
                   {time, status_batch_fn_and_state} =
-                    :timer.tc(&run_epoch/7, [
+                    :timer.tc(&run_epoch/8, [
                       batch_fn,
                       handler_fns,
                       state,
                       data,
                       debug?,
                       force_garbage_collection?,
-                      donate_state?
+                      donate_state?,
+                      chunk_size
                     ])
 
                   if debug? do
@@ -2166,6 +2192,83 @@ defmodule Axon.Loop do
     end
   end
 
+  defp fusion_size(false, _, _), do: nil
+
+  defp fusion_size(_, false, _) do
+    raise ArgumentError, "cannot fuse a loop with jit_compile?: false"
+  end
+
+  defp fusion_size(fuse, true, handlers) do
+    size = Fused.chunk_size!(fuse)
+    # Only the built-in progress handlers are safe to replay after a chunk.
+    # Other handlers may need to change the very next step.
+    if handlers.iteration_started == [] and
+         Enum.all?(handlers.iteration_completed, fn {handler, _} ->
+           handler in [&log_training/1, &log_evaluation/1]
+         end) do
+      size
+    end
+  end
+
+  # A restored checkpoint can already be at the iteration limit.
+  defp run_epoch(cache, _, %{iteration: i, max_iteration: max} = state, _, _, _, _, _)
+       when max > 0 and i >= max do
+    {:continue, cache, state}
+  end
+
+  defp run_epoch(cache, handlers, state, data, debug?, gc?, donate?, size)
+       when is_integer(size) do
+    data =
+      if state.max_iteration > 0 do
+        Stream.take(data, state.max_iteration - state.iteration)
+      else
+        data
+      end
+
+    record? = handlers.iteration_completed != []
+
+    initial = {:continue, cache, state}
+
+    FusedBatches.reduce_while(data, size, initial, fn batches, {_, cache, state} ->
+      stacked = FusedBatches.stack(batches, size)
+      count = length(batches)
+      step_state = maybe_donate_step_state(state.step_state, donate?)
+      counters = {Nx.tensor(state.iteration), Nx.tensor(count)}
+
+      {fun, template, zeros, metrics} =
+        case cache do
+          {:non_compiled, batch_fn, _, strict?, opts} ->
+            {zeros, metrics} = prepare_metrics(batch_fn, hd(batches), state, opts)
+            chunk_fn = Fused.build_chunk_fn(batch_fn, record?, size)
+
+            if strict? do
+              args = [step_state, metrics, stacked, counters]
+              compiled = Nx.Defn.compile(chunk_fn, args, opts)
+              {compiled, Nx.to_template(hd(batches)), zeros, metrics}
+            else
+              {Nx.Defn.jit(chunk_fn, opts), nil, zeros, metrics}
+            end
+
+          {:compiled, fun, template, zeros} ->
+            check_batch_compatible!(template, hd(batches), state.epoch, state.iteration)
+            {fun, template, zeros, state.metrics}
+        end
+
+      {step_state, metrics, log} = fun.(step_state, metrics, stacked, counters)
+      cache = {:compiled, fun, template, zeros}
+      state = %{state | step_state: step_state, metrics: metrics}
+
+      if gc? do
+        :erlang.garbage_collect()
+      end
+
+      case finish_chunk(state, count, log, handlers, debug?) do
+        {:continue, state} -> {:cont, {:continue, cache, state}}
+        {status, state} -> {:halt, {status, cache, state}}
+      end
+    end)
+  end
+
   defp run_epoch(
          batch_fn,
          handler_fns,
@@ -2173,7 +2276,8 @@ defmodule Axon.Loop do
          data,
          debug?,
          force_garbage_collection?,
-         donate_state?
+         donate_state?,
+         nil
        ) do
     Enum.reduce_while(data, {:continue, batch_fn, loop_state}, fn data, {_, batch_fn, state} ->
       case fire_event(:iteration_started, handler_fns, state, debug?) do
@@ -2204,14 +2308,7 @@ defmodule Axon.Loop do
               {:non_compiled, batch_fn, jit_compile?, strict?, jit_opts} ->
                 cond do
                   jit_compile? and strict? ->
-                    zeros =
-                      infer_metrics(batch_fn, data, iters, state.step_state, metrics, jit_opts)
-
-                    # Keeps a value an event handler may have set already.
-                    metrics =
-                      Map.new(zeros, fn {k, zero} ->
-                        {k, zero |> Nx.add(metrics[k]) |> Nx.as_type(Nx.type(zero))}
-                      end)
+                    {zeros, metrics} = prepare_metrics(batch_fn, data, state, jit_opts)
 
                     compiled =
                       Nx.Defn.compile(batch_fn, [data, iters, step_state, metrics], jit_opts)
@@ -2264,6 +2361,47 @@ defmodule Axon.Loop do
                 {:cont, {:continue, batch_fn, state}}
               end
           end
+      end
+    end)
+  end
+
+  defp prepare_metrics(batch_fn, batch, state, opts) do
+    zeros = infer_metrics(batch_fn, batch, state.iteration, state.step_state, state.metrics, opts)
+
+    # Preserve values set by epoch handlers while matching the device loop's types.
+    metrics =
+      Map.new(zeros, fn {key, zero} ->
+        {key, zero |> Nx.add(state.metrics[key]) |> Nx.as_type(Nx.type(zero))}
+      end)
+
+    {zeros, metrics}
+  end
+
+  defp finish_chunk(state, count, _log, %{iteration_completed: []}, _) do
+    bump = fn counts -> %{counts | total: counts.total + count, epoch: counts.epoch + count} end
+
+    counts =
+      state.event_counts
+      |> Map.update!(:iteration_started, bump)
+      |> Map.update!(:iteration_completed, bump)
+
+    {:continue, %{state | event_counts: counts, iteration: state.iteration + count}}
+  end
+
+  defp finish_chunk(state, count, log, handlers, debug?) do
+    log = Nx.backend_transfer(log, Nx.BinaryBackend)
+    metrics = state.metrics
+
+    Enum.reduce_while(0..(count - 1), {:continue, state}, fn i, {_, state} ->
+      state = update_counts(state, :iteration_started)
+      snapshot = Nx.Defn.Composite.traverse(log, & &1[i])
+
+      case fire_event(:iteration_completed, handlers, %{state | metrics: snapshot}, debug?) do
+        {:continue, state} ->
+          {:cont, {:continue, %{state | iteration: state.iteration + 1, metrics: metrics}}}
+
+        {status, state} ->
+          {:halt, {status, %{state | metrics: metrics}}}
       end
     end)
   end
