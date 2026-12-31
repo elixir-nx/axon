@@ -110,7 +110,7 @@ defmodule Axon do
 
       {init_fn, predict_fn} = Axon.build(model1)
 
-      params1 = init_fn.(Nx.template({1, 1}, {:f, 32}), %{})
+      params1 = init_fn.(Nx.template({1, 1}, {:f, 32}), Axon.ModelState.empty())
       # Inputs are referenced by name
       predict_fn.(params1, %{"input_0" => x, "input_1" => y})
 
@@ -179,7 +179,7 @@ defmodule Axon do
 
       {init_fn, predict_fn} = Axon.build(model)
 
-      params = init_fn.(Nx.template({1, 1}, {:f, 32}), %{})
+      params = init_fn.(Nx.template({1, 1}, {:f, 32}), Axon.ModelState.empty())
       predict_fn.(params, inputs)
 
   You may either set the default JIT compiler or backend globally, or
@@ -189,7 +189,7 @@ defmodule Axon do
 
       {init_fn, predict_fn} = Axon.build(model, compiler: EXLA, mode: :train)
 
-      params = init_fn.(Nx.template({1, 1}, {:f, 32}), %{})
+      params = init_fn.(Nx.template({1, 1}, {:f, 32}), Axon.ModelState.empty())
       predict_fn.(params, inputs)
 
   `predict_fn` by default runs in inference mode, which performs certain
@@ -4794,19 +4794,61 @@ defmodule Axon do
 
   ## `init_fn`
 
-  The `init_fn` receives two arguments, the input template and
-  an optional map with initial parameters for layers:
+  The `init_fn` receives two arguments, an input template (a tensor,
+  an `Nx.template/2`, or a container/map of them matching the model
+  inputs) and an `Axon.ModelState` with initial parameters. It returns
+  a new `Axon.ModelState` holding every parameter and state entry the
+  model declares:
 
       {init_fn, predict_fn} = Axon.build(model)
-      init_fn.(Nx.template({1, 1}, {:f, 32}), %{"dense_0" => dense_params})
+
+      # initialize everything from the layers' initializers
+      model_state = init_fn.(Nx.template({1, 1}, :f32), Axon.ModelState.empty())
+
+      # start from pre-trained parameters for some layers
+      model_state =
+        init_fn.(
+          Nx.template({1, 1}, :f32),
+          Axon.ModelState.new(%{"dense_0" => dense_params})
+        )
+
+  The input template determines parameter shapes. The returned state
+  holds the initialized tensors. Calling `init_fn` leaves the model
+  unchanged. Set `:seed` when building the model to reproduce random
+  initialization across builds.
+
+  When loading a partial state, `init_fn` matches entries by path.
+
+    * It uses the supplied tensors and warns when it casts them to
+      match the model's precision policy.
+    * It initializes missing parameters and state entries from their
+      layer initializers. For a nonempty initial state, it lists the
+      missing paths at the `:debug` log level.
+    * It ignores unexpected keys and logs their paths in a warning.
+
+  A shape mismatch also produces a warning. The supplied tensor keeps
+  its shape, so check these warnings before inference. For example, a
+  bias of shape `{1}` can broadcast across every output of a dense layer
+  that expects a bias of shape `{2}`.
+
+  These diagnostics run during tracing. Calls that reuse a compiled
+  initialization function may skip them.
 
   ## `predict_fn`
 
-  The `predict_fn` receives two arguments, the trained parameters
-  and the actual inputs:
+  The `predict_fn` receives two arguments, a model state (typically the
+  one returned by `init_fn` or a trained one) and the actual inputs:
 
       {_init_fn, predict_fn} = Axon.build(model, opts)
-      predict_fn.(params, input)
+      predict_fn.(model_state, input)
+
+  `predict_fn` leaves the supplied model state unchanged. In
+  `:inference` mode (the default) it returns the model output. In `:train` mode it
+  returns `%{prediction: output, state: updated_state}`, where
+  `updated_state` contains the layer state (such as batch normalization
+  statistics) computed during the forward pass; it is up to the caller
+  to merge it back with `Axon.ModelState.update/3`, which is what
+  `Axon.Loop` does.
 
   ## Options
 
@@ -4815,8 +4857,9 @@ defmodule Axon do
       passed, it uses the default compiler configured in `Nx.Defn`;
 
     * `:debug` - if `true`, will log graph traversal and generation
-      metrics. Also forwarded to JIT if debug mode is available
-      for your chosen compiler or backend. Defaults to `false`
+      timing metrics with `Logger.debug/1`. Also forwarded to JIT if
+      debug mode is available for your chosen compiler or backend.
+      Defaults to `false`
 
     * `:print_values` - if `true`, will print intermediate layer
       values to the screen for inspection. This is useful if you need

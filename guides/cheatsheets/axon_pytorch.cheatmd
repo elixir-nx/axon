@@ -314,11 +314,11 @@ model = Axon.input("input", shape: {nil, 784})
 # 2. Build the model to get init_fn
 {init_fn, _predict_fn} = Axon.build(model)
 
-# 3. Initialize parameters using an input shape template and a map with optional values for the parameters.
-#    The second argument is useful when loading saved parameters.
+# 3. Initialize from an input template and an empty model state.
+#    Pass a saved Axon.ModelState as the second argument to reuse parameters.
 input_template = Nx.template({1, 784}, :f32)
-params = init_fn.(input_template, %{})
-# `params` now holds the initialized parameters (e.g., a nested map)
+model_state = init_fn.(input_template, Axon.ModelState.empty())
+# The initialized tensors are in model_state.data.
 ```
 
 #### PyTorch

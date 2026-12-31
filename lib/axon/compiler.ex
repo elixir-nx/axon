@@ -182,10 +182,9 @@ defmodule Axon.Compiler do
           params
         end)
 
-      out =
-        params
-        |> normalize_blocks(model_state_meta)
-        |> merge_model_state!(init_model_state)
+      initialized = normalize_blocks(params, model_state_meta)
+      log_initialized_parameters(initialized.data, init_model_state.data)
+      out = merge_model_state!(initialized, init_model_state)
 
       if debug? do
         Logger.debug("Axon finished init expression generation in #{us_to_ms(time)}ms")
@@ -290,10 +289,90 @@ defmodule Axon.Compiler do
     end
   end
 
+  defp log_initialized_parameters(_data, init_data) when init_data == %{}, do: :ok
+
+  defp log_initialized_parameters(data, init_data) do
+    if :logger.allow(:debug, __MODULE__) and
+         Logger.compare_levels(:debug, Logger.get_process_level(self()) || :all) != :lt do
+      log_paths(
+        :debug,
+        "Missing parameters or state entries were initialized from scratch",
+        missing_paths(data, init_data, [])
+      )
+    end
+  end
+
+  # Leaves in `data` (the freshly initialized state) that have no
+  # counterpart in `init_data`. Paths are accumulated in reverse.
+  defp missing_paths(data, init_data, path) do
+    Enum.flat_map(data, fn
+      {key, %{} = nested} when not is_struct(nested) ->
+        case init_data do
+          %{^key => %{} = init_nested} when not is_struct(init_nested) ->
+            missing_paths(nested, init_nested, [key | path])
+
+          %{^key => _} ->
+            []
+
+          _ ->
+            missing_paths(nested, %{}, [key | path])
+        end
+
+      {key, _leaf} ->
+        if Map.has_key?(init_data, key), do: [], else: [[key | path]]
+    end)
+  end
+
+  defp log_paths(_level, _message, []), do: :ok
+
+  defp log_paths(level, message, paths) do
+    prefix = "[#{length(paths)} total] #{message}: "
+    # Keep complete paths together and leave room for the message prefix.
+    limit = Application.get_env(:logger, :truncate, :infinity)
+    prefix_size = byte_size(prefix)
+
+    last =
+      paths
+      |> Enum.map(&format_path/1)
+      |> Enum.sort()
+      |> Enum.reduce("", fn
+        path, "" ->
+          path
+
+        path, chunk
+        when limit == :infinity or prefix_size + byte_size(chunk) + 2 + byte_size(path) <= limit ->
+          chunk <> ", " <> path
+
+        path, chunk ->
+          Logger.log(level, prefix <> chunk)
+          path
+      end)
+
+    Logger.log(level, prefix <> last)
+  end
+
+  defp format_path(reversed) do
+    path = Enum.reverse(reversed)
+
+    if Enum.all?(path, &is_binary/1) do
+      inspect(Enum.join(path, "."))
+    else
+      inspect(path, charlists: :as_lists)
+    end
+  end
+
   defp merge_model_state!(%Axon.ModelState{} = state, %Axon.ModelState{} = init_state) do
+    {data, unexpected} = merge_params!(state.data, init_state.data, [])
+
+    log_paths(
+      :warning,
+      "Unexpected keys in the initial model state were ignored",
+      unexpected
+    )
+
     %{
       state
-      | data: merge_params!(state.data, init_state.data),
+      | data: data,
         frozen_parameters:
           merge_frozen_parameters(
             state.frozen_parameters,
@@ -434,29 +513,39 @@ defmodule Axon.Compiler do
 
   defp valid_frozen_value(_value, _nested), do: :drop
 
-  defp merge_params!(params, init_params) do
-    Enum.reduce(init_params, params, fn {key, value}, params ->
+  defp merge_params!(params, init_params, path) do
+    Enum.reduce(init_params, {params, []}, fn {key, value}, {params, unexpected} ->
       case params do
         %{^key => %{} = nested} when not is_struct(nested) ->
-          %{params | key => merge_params!(nested, value)}
+          {merged, nested_unexpected} = merge_params!(nested, value, [key | path])
+          {%{params | key => merged}, nested_unexpected ++ unexpected}
 
         %{^key => template} ->
-          %{params | key => merge_type(key, template, value)}
+          {%{params | key => merge_type([key | path], template, value)}, unexpected}
 
         _ ->
-          Logger.warning("found unexpected key in the initial parameters map: #{inspect(key)}")
-          params
+          {params, [[key | path] | unexpected]}
       end
     end)
   end
 
   # A tied parameter stays a reference, its source provides the type.
-  defp merge_type(_key, _template, %Axon.ModelState.SharedParameter{} = value), do: value
+  defp merge_type(_path, _template, %Axon.ModelState.SharedParameter{} = value), do: value
 
-  defp merge_type(key, template, value) do
+  defp merge_type(path, template, value) do
+    expected = Nx.shape(template)
+    actual = Nx.shape(value)
+
+    if expected != actual do
+      Logger.warning(
+        "initial shape for parameter #{Enum.join(Enum.reverse(path), ".")} does not match the model, " <>
+          "expected #{inspect(expected)}, got #{inspect(actual)}"
+      )
+    end
+
     if Nx.type(template) != Nx.type(value) do
       Logger.warning(
-        "initial type for parameter #{key} does not match policy," <>
+        "initial type for parameter #{Enum.join(Enum.reverse(path), ".")} does not match policy," <>
           " consider using Axon.MixedPrecision.cast before passing" <>
           " initial state to model initialization function to avoid" <>
           " type casts"
